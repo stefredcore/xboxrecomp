@@ -573,10 +573,34 @@ int mkb_enabled(void)
 /* The recompiled game's process is the foreground one. Raw input with
  * INPUTSINK keeps arriving while the user is in another app, and the
  * mouse must go on behaving normally there. */
+/* 1 from the game window's losing the focus (Alt-Tab, a click in another
+ * app) until a click in its client area, 2 while that click is held: the
+ * user is elsewhere, though the window may be in front again -- dragged or
+ * closed by its caption, which a confined pointer could not reach. The
+ * layer stands aside meanwhile; mkb_merge takes over again once the click
+ * is let go, without it. */
+static volatile LONG s_away;
+static volatile LONG s_away_click;   /* GetTickCount of that click */
+
+void mkb_window_focus_lost(void)
+{
+    InterlockedExchange(&s_away, 1);
+}
+
+void mkb_window_click(void)
+{
+    if (InterlockedCompareExchange(&s_away, 2, 1) == 1)
+        InterlockedExchange(&s_away_click, (LONG)GetTickCount());
+}
+
 static int game_is_foreground(void)
 {
     DWORD pid = 0;
-    HWND fg = GetForegroundWindow();
+    HWND fg;
+
+    if (InterlockedCompareExchange(&s_away, 0, 0))
+        return 0;
+    fg = GetForegroundWindow();
     if (!fg)
         return 0;
     GetWindowThreadProcessId(fg, &pid);
@@ -591,6 +615,44 @@ static int game_is_foreground(void)
  * the pointer goes through the window's class cursor instead: a blank one
  * while captured, the old one back on release. (A NULL class cursor would
  * not do: Windows then leaves the pointer as it was.) */
+/* mkb_mouse_look(): the time of its last call, 0 never. */
+static volatile LONG s_look_tick;
+
+/* The title turns its view with the mouse now (it called mkb_mouse_look
+ * within the last tenth of a second): not in its menus, a pause or a
+ * cutscene, where it reads where the pointer is instead. */
+static int mouse_looking(void)
+{
+    LONG t = InterlockedCompareExchange(&s_look_tick, 0, 0);
+    return t && (LONG)(GetTickCount() - (DWORD)t) < 100;
+}
+
+/* Where the pointer may go while captured, set again each poll when it
+ * changed (the window moved, was sized or went fullscreen): while the mouse
+ * turns the view, one pixel in the middle of the client area -- held still,
+ * so it reaches neither the frame, the caption nor another window (raw
+ * input reads the motion all the same); otherwise the client area, where a
+ * title's menus follow it (mkb_pointer_show; the pointer shows once it
+ * moves). Never the frame: on it a hidden pointer would size the window.
+ * The window's procedure lets go at once when it loses the focus
+ * (fb_present.c). */
+static void mkb_clip_cursor(HWND fg, int still)
+{
+    RECT r, cur;
+
+    if (!fg || !GetClientRect(fg, &r) || r.right <= r.left || r.bottom <= r.top)
+        return;
+    MapWindowPoints(fg, NULL, (POINT *)&r, 2);
+    if (still) {
+        r.left = (r.left + r.right) / 2;
+        r.top = (r.top + r.bottom) / 2;
+        r.right = r.left + 1;
+        r.bottom = r.top + 1;
+    }
+    if (!GetClipCursor(&cur) || !EqualRect(&r, &cur))
+        ClipCursor(&r);
+}
+
 static void mkb_manage_cursor(int capture)
 {
     static HWND hidden;          /* window whose class cursor we blanked */
@@ -603,8 +665,10 @@ static void mkb_manage_cursor(int capture)
     unsigned long now = GetTickCount();
     HWND fg = capture ? GetForegroundWindow() : NULL;
     int want = capture == 2;
-    if (now - last < 500 && hidden == fg && shown == want)
+    if (now - last < 500 && hidden == fg && shown == want) {
+        mkb_clip_cursor(fg, !want && mouse_looking());
         return;
+    }
     last = now;
 
     if (hidden && hidden != fg) {
@@ -615,7 +679,6 @@ static void mkb_manage_cursor(int capture)
         ClipCursor(NULL);
     }
     if (fg) {
-        RECT r;
         int changed = 0;
         if (!blank) {
             BYTE and_mask[32 * 32 / 8], xor_mask[32 * 32 / 8];
@@ -656,8 +719,7 @@ static void mkb_manage_cursor(int capture)
             if (GetCursorPos(&pt))
                 SetCursorPos(pt.x, pt.y);
         }
-        if (GetWindowRect(fg, &r))
-            ClipCursor(&r);
+        mkb_clip_cursor(fg, !want && mouse_looking());
     }
 }
 
@@ -825,6 +887,7 @@ int mkb_mouse_look(double *yaw_deg, double *pitch_deg)
     *yaw_deg = *pitch_deg = 0.0;
     if (!mkb_enabled())
         return 0;
+    InterlockedExchange(&s_look_tick, (LONG)(GetTickCount() | 1));
     QueryPerformanceFrequency(&f);
     freq = f.QuadPart;
     /* Counts gathered while the view was not being turned (menus, pause,
@@ -909,6 +972,18 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (!s_active) {
         mkb_manage_cursor(0);
         return 0;
+    }
+
+    /* The click that brought the user back (s_away 2): once the buttons are
+     * up, and raw input has had the time to report them, the layer takes
+     * over again with that click's presses dropped. */
+    if (InterlockedCompareExchange(&s_away, 0, 0) == 2 &&
+            GetTickCount() - (DWORD)InterlockedCompareExchange(&s_away_click, 0, 0) > 100 &&
+            !s_vk_down[VK_LBUTTON] && !s_vk_down[VK_RBUTTON] && !s_vk_down[VK_MBUTTON] &&
+            !s_vk_down[VK_XBUTTON1] && !s_vk_down[VK_XBUTTON2]) {
+        s_vk_hit[VK_LBUTTON] = s_vk_hit[VK_RBUTTON] = s_vk_hit[VK_MBUTTON] = 0;
+        s_vk_hit[VK_XBUTTON1] = s_vk_hit[VK_XBUTTON2] = 0;
+        InterlockedExchange(&s_away, 0);
     }
 
     /* Foreground gate: while the user is elsewhere the mouse belongs to

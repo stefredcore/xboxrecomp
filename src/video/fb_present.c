@@ -48,6 +48,7 @@
  * is the thing that receives the keys, so that is what has to remember
  * them. */
 #include "keyboard.h"   /* src/input */
+#include "mkb_input.h"  /* src/input */
 #include "gpu_present.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include <stdbool.h>
@@ -688,16 +689,24 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             int vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
             if (vk)
                 xbox_InputKeySet(vk, down);
-            if (down)
+            if (down) {
                 SetCapture(h);
-            else if (!(w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)))
+                mkb_window_click();     /* back in the game after leaving it */
+            } else if (!(w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) {
                 ReleaseCapture();
+            }
         }
         return m == WM_XBUTTONDOWN || m == WM_XBUTTONUP ? TRUE : 0;
 
-    /* Alt-tabbing away with a key held would leave it held for ever. */
+    /* Alt-tabbing away with a key held would leave it held for ever. The
+     * pointer goes free here too, at once, and stays free until a click in
+     * the client area (mkb_window_focus_lost): the mouse layer confines it
+     * while the game is played, and would take it back from the caption the
+     * moment the window is in front again. */
     case WM_KILLFOCUS:
         xbox_InputKeysClear();
+        ClipCursor(NULL);
+        mkb_window_focus_lost();
         return 0;
     }
     return DefWindowProcA(h, m, w, l);

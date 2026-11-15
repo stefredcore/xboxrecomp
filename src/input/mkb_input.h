@@ -132,6 +132,15 @@ void mkb_title_aiming(void);
 int mkb_in_use(void);
 const char *mkb_bound_key(const char *name, int n);
 
+/*
+ * For the game window's procedure: its losing the focus frees the pointer
+ * and stands the layer aside, the window in front again or not -- its
+ * caption and frame then work as any window's -- until a click in its
+ * client area, which the title does not see.
+ */
+void mkb_window_focus_lost(void);
+void mkb_window_click(void);
+
 #ifdef __cplusplus
 }
 #endif
