@@ -396,6 +396,7 @@ static volatile unsigned char s_vk_down[256]; /* held keys and mouse buttons */
 static volatile unsigned char s_vk_hit[256];  /* went down since last poll   */
 
 static volatile LONG s_active = 1;   /* F9 toggles this               */
+static volatile LONG s_kbm_last = 1; /* keys or mouse used last, not a pad */
 static volatile LONG s_thread_up;
 
 /* F9 is read on the input thread, so the toggle works even while the
@@ -866,6 +867,30 @@ int mkb_action(const char *name)
     return 0;
 }
 
+int mkb_in_use(void)
+{
+    if (!mkb_enabled() || !InterlockedCompareExchange(&s_active, 0, 0))
+        return 0;
+    return InterlockedCompareExchange(&s_kbm_last, 0, 0) != 0;
+}
+
+const char *mkb_bound_key(const char *name, int n)
+{
+    const MkbAction *a;
+    int c;
+
+    if (!name || n < 0 || !mkb_enabled())
+        return NULL;
+    if (*name == '+') {
+        a = action_find(name + 1);
+        return a && n < a->count ? xbox_InputMap_KeyName(a->key[n]) : NULL;
+    }
+    c = xbox_InputMap_ControlFromName(name);
+    if (c < 0 || c >= INPUT_CONTROL_COUNT || n >= s_cfg.keys.count[c])
+        return NULL;
+    return xbox_InputMap_KeyName(s_cfg.keys.key[c][n]);
+}
+
 int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     static XBOX_GAMEPAD last;
@@ -928,6 +953,23 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         mkb_aim_vector(vx / s_cfg.full_cps, fy, &ax, &ay);
         if (s_cfg.mouse_stick == 1) { mk.sThumbLX = ax; mk.sThumbLY = ay; }
         else                        { mk.sThumbRX = ax; mk.sThumbRY = ay; }
+    }
+
+    /* Which was used last, the keys and mouse or the pad (its state as the
+     * host read it, before the merge): a key, a mouse button, the wheel or
+     * the mouse moving is the keyboard's; a pad button, a trigger or a stick
+     * past a firm push the pad's. Unchanged while neither moves. */
+    {
+        const XBOX_GAMEPAD *p = &pState->Gamepad;
+        int kbm = wheel != 0 || vx != 0.0 || vy != 0.0, pad = p->wButtons != 0;
+        for (i = 0; i < INPUT_KEY_COUNT && !kbm; i++)
+            kbm = down[i] && i != MKB_TOGGLE_VK;
+        for (i = 0; i < 8 && !pad; i++)
+            pad = p->bAnalogButtons[i] > 64;
+        pad |= abs(p->sThumbLX) > 16000 || abs(p->sThumbLY) > 16000 ||
+               abs(p->sThumbRX) > 16000 || abs(p->sThumbRY) > 16000;
+        if (kbm || pad)
+            InterlockedExchange(&s_kbm_last, kbm);
     }
 
     xbox_InputMap_PadMerge(&pState->Gamepad, &mk);

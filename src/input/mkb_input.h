@@ -120,6 +120,18 @@ int mkb_pointer_click(void);
  */
 void mkb_title_aiming(void);
 
+/*
+ * For a title's prompts. mkb_in_use() is 1 while the keyboard and mouse
+ * were what the player used last -- a key, a mouse button, the wheel or
+ * the mouse moving -- and 0 once a pad's button, trigger or stick (past a
+ * firm push) was; it starts at 1, and is 0 while the layer is off or
+ * released (F9). mkb_bound_key() names the n-th key (0 first) mkb.ini
+ * binds to an action ("+menu_accept") or a pad control ("a", "dpad_up"),
+ * by its canonical name ("enter", "mouse1"); NULL past the last.
+ */
+int mkb_in_use(void);
+const char *mkb_bound_key(const char *name, int n);
+
 #ifdef __cplusplus
 }
 #endif
