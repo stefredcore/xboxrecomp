@@ -27,6 +27,12 @@ void  gpu_present_set_aspect(float aspect);
  * as the TV encoder's flicker filter; 0 is off. A shared frame's rows are the
  * lines of gpu_present_shared, however much larger it is drawn. */
 void  gpu_present_set_flicker(float weight);
+/* The DAC's gamma ramp (256 red, 256 green, 256 blue) every shown pixel goes
+ * through before the flicker filter; identity until set. Any thread. */
+void  gpu_present_set_gamma(const uint8_t ramp[768]);
+/* The video levels the picture leaves the console with, after the ramp:
+ * out = (in - black) * gain, clamped to 0..255. Any thread. */
+void  gpu_present_set_levels(float black, float gain);
 void gpu_present_shutdown(void);
 #endif
 #endif
