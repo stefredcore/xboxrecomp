@@ -287,6 +287,18 @@ void xbox_FramebufferWindowSetFlicker(uint32_t level)
     gpu_present_set_flicker(e && e[0] == '0' ? 0.0f : (float)level / 20.0f);
 }
 
+/* The DAC's gamma ramp: what D3D's SetGammaRamp writes through the palette
+ * registers (PRMDIO 0x3C8/0x3C9), 256 red, 256 green, 256 blue. */
+void xbox_FramebufferWindowSetGamma(const uint8_t ramp[768])
+{
+    gpu_present_set_gamma(ramp);
+}
+
+void xbox_FramebufferWindowSetLevels(float black, float gain)
+{
+    gpu_present_set_levels(black, gain);
+}
+
 /* One shown row of a 2x-wide anti-aliased 32-bit surface. The console's
  * scan-out filters the 2x1 (or 2x2, s_fb_aa_sy 2) samples behind each pixel
  * into one; taking every other sample instead showed the aliasing the title

@@ -98,6 +98,15 @@ void xbox_FramebufferWindowSetFrameAspect(float aspect);
 int  xbox_FramebufferWindowPointer(int *x, int *y);
 /* The TV encoder's flicker filter, 0 (off) to 5, as the title set it. */
 void xbox_FramebufferWindowSetFlicker(uint32_t level);
+/* The gamma ramp the console's DAC puts every scanned-out pixel through, as
+ * the title wrote it into the palette registers: 256 red values, then 256
+ * green, then 256 blue. The window shows the frame through it (D3D11
+ * presentation); identity until a title sets one. */
+void xbox_FramebufferWindowSetGamma(const uint8_t ramp[768]);
+/* The levels the console's video output gives the picture after the ramp,
+ * as measured on a capture of it: every channel becomes (value - black) *
+ * gain, clamped to 0..255. Identity (0, 1) until a title sets them. */
+void xbox_FramebufferWindowSetLevels(float black, float gain);
 int  xbox_FramebufferDumpBmp(const char *path);
 /* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
  * UTF-16 title (40 chars max); the stats come from each flip. */

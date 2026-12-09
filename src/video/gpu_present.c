@@ -53,19 +53,38 @@ static HWND                      s_hwnd;
 static uint32_t                  s_w, s_h;      /* frame size */
 static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
 static int                       s_vsync = 1;
+/* The DAC's gamma ramp as a 256x1 texture (red, green, blue in the texel's
+ * channels), identity until gpu_present_set_gamma; a ramp set waits in
+ * s_gamma until the next frame shows. */
+static ID3D11Texture2D          *s_lut;
+static ID3D11ShaderResourceView *s_lut_srv;
+static ID3D11SamplerState       *s_lut_samp;
+static uint8_t                   s_gamma[768];
+static int                       s_gamma_set;  /* else identity */
+/* Video levels after the ramp (gpu_present_set_levels): out = (in - black)
+ * * gain, clamped; 0 and 1 leave the ramp's values as they are. */
+static float                     s_black, s_gain = 1.0f;
+static volatile LONG             s_gamma_gen, s_gamma_shown;
+static SRWLOCK                   s_gamma_lock = SRWLOCK_INIT;
 
 /* A triangle covering the viewport, from the vertex id; uv 0..1. */
 static const char s_hlsl[] =
     "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+    "Texture2D lut : register(t1); SamplerState ls : register(s1);\n"
     "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
     "V vs(uint i : SV_VertexID) { V o; float2 q = float2((i << 1) & 2, i & 2);\n"
     "  o.uv = q; o.p = float4(q * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
-    "float4 ps(V i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n"
+    /* the DAC's gamma ramp, between its entries where a filtered frame falls */
+    "float3 g(float3 c) { float3 u = saturate(c) * (255.0 / 256.0) + 0.5 / 256.0;\n"
+    "  return float3(lut.SampleLevel(ls, float2(u.r, 0.5), 0).r,\n"
+    "                lut.SampleLevel(ls, float2(u.g, 0.5), 0).g,\n"
+    "                lut.SampleLevel(ls, float2(u.b, 0.5), 0).b); }\n"
+    "float4 ps(V i) : SV_Target { return float4(g(t.Sample(s, i.uv).rgb), 1); }\n"
     "cbuffer F : register(b0) { float fw, fdy, f0, f1; };\n"
     "float4 pf(V i) : SV_Target {\n"
-    "  float3 c = t.Sample(s, i.uv).rgb * (1 - 2 * fw)\n"
-    "           + (t.Sample(s, i.uv - float2(0, fdy)).rgb\n"
-    "              + t.Sample(s, i.uv + float2(0, fdy)).rgb) * fw;\n"
+    "  float3 c = g(t.Sample(s, i.uv).rgb) * (1 - 2 * fw)\n"
+    "           + (g(t.Sample(s, i.uv - float2(0, fdy)).rgb)\n"
+    "              + g(t.Sample(s, i.uv + float2(0, fdy)).rgb)) * fw;\n"
     "  return float4(c, 1); }\n";
 
 /* A shared frame into the frame texture, pixel for pixel, as aa_resolve_row
@@ -201,6 +220,74 @@ static ID3DBlob *compile(const char *entry, const char *target)
     return compile_src(s_hlsl, entry, target);
 }
 
+void gpu_present_set_gamma(const uint8_t ramp[768])
+{
+    AcquireSRWLockExclusive(&s_gamma_lock);
+    memcpy(s_gamma, ramp, sizeof s_gamma);
+    s_gamma_set = 1;
+    ReleaseSRWLockExclusive(&s_gamma_lock);
+    InterlockedIncrement(&s_gamma_gen);
+}
+
+void gpu_present_set_levels(float black, float gain)
+{
+    AcquireSRWLockExclusive(&s_gamma_lock);
+    s_black = black;
+    s_gain = gain > 0.0f ? gain : 1.0f;
+    ReleaseSRWLockExclusive(&s_gamma_lock);
+    InterlockedIncrement(&s_gamma_gen);
+}
+
+/* The ramp texture, identity; the ramp set last goes in at the next frame. */
+static int make_lut(void)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SAMPLER_DESC sd;
+    D3D11_SUBRESOURCE_DATA init;
+    uint8_t id[256 * 4];
+    int i;
+
+    for (i = 0; i < 256; i++) {
+        id[i * 4] = id[i * 4 + 1] = id[i * 4 + 2] = (uint8_t)i;
+        id[i * 4 + 3] = 255;
+    }
+    ZeroMemory(&td, sizeof td);
+    td.Width = 256; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    init.pSysMem = id; init.SysMemPitch = sizeof id; init.SysMemSlicePitch = 0;
+    ZeroMemory(&sd, sizeof sd);
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    return SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &init, &s_lut))
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_lut,
+                                                           NULL, &s_lut_srv))
+        && SUCCEEDED(ID3D11Device_CreateSamplerState(s_dev, &sd, &s_lut_samp));
+}
+
+static void update_lut(void)
+{
+    LONG gen = InterlockedCompareExchange(&s_gamma_gen, 0, 0);
+    uint8_t t[256 * 4];
+    int i;
+
+    if (gen == s_gamma_shown || !s_lut)
+        return;
+    AcquireSRWLockShared(&s_gamma_lock);
+    for (i = 0; i < 256 * 3; i++) {
+        float v = ((float)(s_gamma_set ? s_gamma[i] : (uint8_t)i) - s_black) * s_gain;
+        t[(i & 255) * 4 + (i >> 8)] =
+            (uint8_t)(v <= 0.0f ? 0 : v >= 255.0f ? 255 : (int)(v + 0.5f));
+    }
+    for (i = 0; i < 256; i++)
+        t[i * 4 + 3] = 255;
+    ReleaseSRWLockShared(&s_gamma_lock);
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_lut, 0, NULL, t, sizeof t, 0);
+    s_gamma_shown = gen;
+}
+
 int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
 {
     DXGI_SWAP_CHAIN_DESC sd;
@@ -265,7 +352,7 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     vsb = compile("vs", "vs_4_0");
     psb = compile("ps", "ps_4_0");
     if (!vsb || !psb || !make_rtv()
-        || !make_frame(width, height)
+        || !make_frame(width, height) || !make_lut()
         || FAILED(ID3D11Device_CreateSamplerState(s_dev, &smp, &s_samp))
         || FAILED(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
                                                   ID3D10Blob_GetBufferSize(vsb), NULL, &s_vs))
@@ -361,8 +448,11 @@ static int show_frame(void)
     } else {
         ID3D11DeviceContext_PSSetShader(s_ctx, s_ps, NULL, 0);
     }
+    update_lut();
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 1, 1, &s_lut_srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 1, 1, &s_lut_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
      * the caller keeps its own 16 ms sleep instead of spinning a core. */
@@ -492,6 +582,10 @@ void gpu_present_shutdown(void)
     if (s_ps)    { ID3D11PixelShader_Release(s_ps);           s_ps = NULL; }
     if (s_vs)    { ID3D11VertexShader_Release(s_vs);          s_vs = NULL; }
     if (s_samp)  { ID3D11SamplerState_Release(s_samp);        s_samp = NULL; }
+    if (s_lut_samp) { ID3D11SamplerState_Release(s_lut_samp); s_lut_samp = NULL; }
+    if (s_lut_srv) { ID3D11ShaderResourceView_Release(s_lut_srv); s_lut_srv = NULL; }
+    if (s_lut)   { ID3D11Texture2D_Release(s_lut);            s_lut = NULL; }
+    s_gamma_shown = -1;
     if (s_srv)   { ID3D11ShaderResourceView_Release(s_srv);   s_srv = NULL; }
     if (s_frame) { ID3D11Texture2D_Release(s_frame);          s_frame = NULL; }
     if (s_rtv)   { ID3D11RenderTargetView_Release(s_rtv);     s_rtv = NULL; }
