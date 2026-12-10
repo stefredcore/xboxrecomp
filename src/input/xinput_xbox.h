@@ -95,6 +95,14 @@ void xbox_InputInit(void);
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
 /**
+ * A title's own button layout: called with each real pad's buttons (wButtons,
+ * the eight analog ones) before the keyboard and mouse are merged in, so it
+ * changes the pad's buttons and none the keys give. NULL for none.
+ */
+typedef void (*XboxPadFilter)(DWORD dwPort, WORD *wButtons, BYTE bAnalogButtons[8]);
+void xbox_InputSetPadFilter(XboxPadFilter filter);
+
+/**
  * Set controller vibration.
  */
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration);

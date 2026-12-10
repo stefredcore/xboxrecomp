@@ -133,6 +133,25 @@ int mkb_in_use(void);
 const char *mkb_bound_key(const char *name, int n);
 
 /*
+ * Waiting for a key to bind, for a title's own controls page:
+ * mkb_capture_start(1) listens and forgets what was pressed before,
+ * mkb_capture_start(0) stops. While listening, mkb_capture_key() returns the
+ * first key or mouse button that went down since (its virtual key; Shift,
+ * Ctrl and Alt by their side, VK_LSHIFT...) or wheel step
+ * (MKB_CAPTURE_WHEEL_UP/DOWN), once, and 0 while there was none. F9 is the
+ * layer's own and never comes; nor does anything pressed while the game is
+ * not in the foreground. The key still acts as bound meanwhile: the title
+ * keeps its own actions off while it listens.
+ */
+#define MKB_CAPTURE_WHEEL_UP   0x100
+#define MKB_CAPTURE_WHEEL_DOWN 0x101
+void mkb_capture_start(int on);
+/* mkb.ini read again (a game's settings page changed it), on the polling
+ * thread between polls. */
+void mkb_reload(void);
+int mkb_capture_key(void);
+
+/*
  * For the game window's procedure: its losing the focus frees the pointer
  * and stands the layer aside, the window in front again or not -- its
  * caption and frame then work as any window's -- until a click in its

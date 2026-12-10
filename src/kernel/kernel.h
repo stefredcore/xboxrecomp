@@ -1275,6 +1275,10 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
  * one field per vblank, so its low bit is the field parity that the field pin
  * (port 0x80C0) reports. */
 uint32_t xbox_VblankCount(void);
+/* The display rate the vblanks come at, changed while running (a title's
+ * own setting, as RECOMP_VBLANK_HZ sets it at the start): 20 to 240 Hz. The
+ * schedule starts again at the next vblank. */
+void xbox_VblankSetHz(uint32_t hz);
 
 /* cpuid for lifted code (kernel_hal.c): the Xbox's Pentium III. Also declared
  * in templates/runtime/recomp_types.h for generated code. */
