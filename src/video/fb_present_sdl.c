@@ -102,6 +102,10 @@ void xbox_FramebufferWindowSetAAKernel(uint32_t kernel) { (void)kernel; }
 void xbox_FramebufferWindowSetGpu(XboxFramebufferGpu fn) { (void)fn; }
 void xbox_FramebufferWindowSetFrameAspect(float aspect) { (void)aspect; }
 void xbox_FramebufferWindowSetFlicker(uint32_t level) { (void)level; }
+void xbox_FramebufferWindowFlickerAgain(void) {}
+void xbox_FramebufferWindowSetVsync(int on) { (void)on; }
+void xbox_FramebufferWindowSetFullscreen(int on) { (void)on; }
+void xbox_FramebufferWindowShowOutline(float aspect, uint32_t ms) { (void)aspect; (void)ms; }
 void xbox_FramebufferWindowSetGamma(const uint8_t ramp[768]) { (void)ramp; }
 void xbox_FramebufferWindowSetLevels(float black, float gain) { (void)black; (void)gain; }
 

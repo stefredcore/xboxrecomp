@@ -112,6 +112,16 @@ static const char s_resolve_hlsl[] =
     "  return float4(c.rgb, 1);\n"
     "}\n";
 
+/* The outline of a picture's shape (gpu_present_show_outline): one colour. */
+static const char s_outline_hlsl[] =
+    "cbuffer O : register(b0) { float4 oc; };\n"
+    "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "float4 ps(V i) : SV_Target { return oc; }\n";
+static ID3D11PixelShader *s_ops;
+static ID3D11Buffer      *s_ocb;
+static volatile float     s_outline_aspect;   /* 0: none */
+static volatile DWORD     s_outline_until;
+
 /* Textures opened from a back end's shared handles. */
 typedef struct {
     void                     *handle;
@@ -372,6 +382,11 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     return 1;
 }
 
+void gpu_present_set_vsync(int on)
+{
+    s_vsync = on != 0;
+}
+
 void gpu_present_set_flicker(float weight)
 {
     s_flicker = weight;
@@ -398,6 +413,75 @@ static int flicker_ready(void)
             return 0;
     }
     return s_fcb != NULL;
+}
+
+void gpu_present_show_outline(float aspect, uint32_t ms)
+{
+    s_outline_until = GetTickCount() + ms;
+    s_outline_aspect = aspect;
+}
+
+/* The outline over the shown frame, centred, the largest of its shape that
+ * fits; fading out over its last 400 ms. */
+static void draw_outline(void)
+{
+    float a = s_outline_aspect, f, c[4];
+    long left = (long)(s_outline_until - GetTickCount());
+    float x0, y0, w, h, t, band[4][4];
+    D3D11_VIEWPORT vp;
+    int i;
+
+    if (a <= 0.0f)
+        return;
+    if (left <= 0) {
+        s_outline_aspect = 0.0f;
+        return;
+    }
+    if (!s_ops) {
+        D3D11_BUFFER_DESC bd;
+        ID3DBlob *b = compile_src(s_outline_hlsl, "ps", "ps_4_0");
+        ZeroMemory(&bd, sizeof bd);
+        bd.ByteWidth = sizeof c;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (!b || FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
+                                                        ID3D10Blob_GetBufferSize(b), NULL, &s_ops))
+               || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_ocb))) {
+            if (b) ID3D10Blob_Release(b);
+            if (s_ops) { ID3D11PixelShader_Release(s_ops); s_ops = NULL; }
+            s_outline_aspect = 0.0f;
+            return;
+        }
+        ID3D10Blob_Release(b);
+    }
+    f = left < 400 ? (float)left / 400.0f : 1.0f;
+    c[0] = 1.0f * f; c[1] = 0.6f * f; c[2] = 0.15f * f; c[3] = 1.0f;
+    if ((float)s_bw > (float)s_bh * a) {
+        h = (float)s_bh;
+        w = h * a;
+    } else {
+        w = (float)s_bw;
+        h = w / a;
+    }
+    x0 = ((float)s_bw - w) * 0.5f;
+    y0 = ((float)s_bh - h) * 0.5f;
+    t = (float)s_bh / 240.0f;
+    if (t < 2.0f)
+        t = 2.0f;
+    band[0][0] = x0;         band[0][1] = y0;         band[0][2] = w; band[0][3] = t;
+    band[1][0] = x0;         band[1][1] = y0 + h - t; band[1][2] = w; band[1][3] = t;
+    band[2][0] = x0;         band[2][1] = y0;         band[2][2] = t; band[2][3] = h;
+    band[3][0] = x0 + w - t; band[3][1] = y0;         band[3][2] = t; band[3][3] = h;
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_ocb, 0, NULL, c, 0, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_ops, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_ocb);
+    vp.MinDepth = 0; vp.MaxDepth = 1;
+    for (i = 0; i < 4; i++) {
+        vp.TopLeftX = band[i][0]; vp.TopLeftY = band[i][1];
+        vp.Width = band[i][2];    vp.Height = band[i][3];
+        ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+        ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    }
 }
 
 /* Returns 0 when nothing was shown: the window is occluded or the display
@@ -454,6 +538,7 @@ static int show_frame(void)
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 1, 1, &s_lut_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    draw_outline();
     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
      * the caller keeps its own 16 ms sleep instead of spinning a core. */
     return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
@@ -588,6 +673,8 @@ void gpu_present_shutdown(void)
     s_gamma_shown = -1;
     if (s_srv)   { ID3D11ShaderResourceView_Release(s_srv);   s_srv = NULL; }
     if (s_frame) { ID3D11Texture2D_Release(s_frame);          s_frame = NULL; }
+    if (s_ops)   { ID3D11PixelShader_Release(s_ops);           s_ops = NULL; }
+    if (s_ocb)   { ID3D11Buffer_Release(s_ocb);                s_ocb = NULL; }
     if (s_rtv)   { ID3D11RenderTargetView_Release(s_rtv);     s_rtv = NULL; }
     if (s_chain) { IDXGISwapChain_Release(s_chain);           s_chain = NULL; }
     if (s_ctx)   { ID3D11DeviceContext_Release(s_ctx);        s_ctx = NULL; }

@@ -98,6 +98,16 @@ void xbox_FramebufferWindowSetFrameAspect(float aspect);
 int  xbox_FramebufferWindowPointer(int *x, int *y);
 /* The TV encoder's flicker filter, 0 (off) to 5, as the title set it. */
 void xbox_FramebufferWindowSetFlicker(uint32_t level);
+/* The level the title set, again: after RECOMP_FLICKER_FILTER changed. */
+void xbox_FramebufferWindowFlickerAgain(void);
+/* Settings changed while running (a game's own settings page): vsync on or
+ * off from the next frame, as RECOMP_PRESENT_VSYNC at the start; the window
+ * in borderless fullscreen or not, as F11 switches it. */
+void xbox_FramebufferWindowSetVsync(int on);
+void xbox_FramebufferWindowSetFullscreen(int on);
+/* An outline, for ms milliseconds, of where a picture of shape aspect
+ * (width / height) reaches in the window (D3D11 presentation). */
+void xbox_FramebufferWindowShowOutline(float aspect, uint32_t ms);
 /* The gamma ramp the console's DAC puts every scanned-out pixel through, as
  * the title wrote it into the palette registers: 256 red values, then 256
  * green, then 256 blue. The window shows the frame through it (D3D11

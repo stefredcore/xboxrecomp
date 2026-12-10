@@ -3564,9 +3564,18 @@ static void kernel_vblank_raise(void)
  * (RECOMP_CONSOLE_REGION=pal), 60 Hz otherwise. A PAL title paced on vblanks
  * runs at its original speed only at 50. RECOMP_VBLANK_HZ overrides either
  * (e.g. 60 for a PAL title on a 60 Hz monitor, once its timing allows). */
+static uint32_t s_vblank_hz;
+static volatile LONG s_vblank_hz_new;      /* xbox_VblankSetHz's, until the tick takes it */
+
+void xbox_VblankSetHz(uint32_t hz)
+{
+    if (hz >= 20 && hz <= 240)
+        InterlockedExchange(&s_vblank_hz_new, (LONG)hz);
+}
+
 static uint32_t vblank_hz(void)
 {
-    static uint32_t hz;
+    uint32_t hz = s_vblank_hz;
     if (!hz) {
         const char *e = getenv("RECOMP_VBLANK_HZ");
         const char *r = getenv("RECOMP_CONSOLE_REGION");
@@ -3574,6 +3583,7 @@ static uint32_t vblank_hz(void)
         if (v < 20 || v > 240)
             v = (r && (r[0] == 'p' || r[0] == 'P')) ? 50u : 60u;
         hz = v;
+        s_vblank_hz = hz;
         fprintf(stderr, "  [VBLANK] %u Hz\n", hz);
     }
     return hz;
@@ -3597,6 +3607,16 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
         started = 1;
         t0_ns = now_ns;
         count = 0;
+    }
+    {
+        LONG hz = InterlockedExchange(&s_vblank_hz_new, 0);
+        if (hz) {                       /* a new rate: its schedule from here */
+            vblank_hz();
+            s_vblank_hz = (uint32_t)hz;
+            t0_ns = now_ns;
+            count = 0;
+            fprintf(stderr, "  [VBLANK] %u Hz from now\n", s_vblank_hz);
+        }
     }
     due = vblank_due(t0_ns, count);
     if (now_ns < due) {

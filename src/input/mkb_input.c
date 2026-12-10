@@ -380,6 +380,15 @@ static void mkb_load_config(void)
     }
 }
 
+/* mkb.ini again, after a game's own settings page wrote it: the layout and
+ * the mouse's settings from the next poll. Call it on the thread that polls
+ * (mkb_merge), between polls. */
+void mkb_reload(void)
+{
+    if (mkb_enabled())
+        mkb_load_config();
+}
+
 /* ---- raw input thread -------------------------------------------------- */
 
 /* Mouse motion, as (time, dx, dy) samples: the poll averages the ones in
@@ -410,12 +419,20 @@ static LONGLONG qpc_now(void)
     return c.QuadPart;
 }
 
+/* mkb_capture_start/mkb_capture_key: listening, and the first key since
+ * (0 none). */
+static volatile LONG s_cap_on;
+static volatile LONG s_cap_key;
+
 static void key_set(UINT vk, int down)
 {
     if (vk >= 256)
         return;
-    if (down && !s_vk_down[vk])
+    if (down && !s_vk_down[vk]) {
         s_vk_hit[vk] = 1;
+        if (s_cap_on && vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU && vk != MKB_TOGGLE_VK)
+            InterlockedCompareExchange(&s_cap_key, (LONG)vk, 0);
+    }
     s_vk_down[vk] = (unsigned char)(down != 0);
 }
 
@@ -456,8 +473,12 @@ static void mkb_handle_raw(HRAWINPUT h)
             if (m->usButtonFlags & btn[i].down) key_set(btn[i].vk, 1);
             if (m->usButtonFlags & btn[i].up)   key_set(btn[i].vk, 0);
         }
-        if (m->usButtonFlags & RI_MOUSE_WHEEL)
+        if (m->usButtonFlags & RI_MOUSE_WHEEL) {
             InterlockedAdd(&s_wheel, (SHORT)m->usButtonData / WHEEL_DELTA);
+            if (s_cap_on && (SHORT)m->usButtonData)
+                InterlockedCompareExchange(&s_cap_key, (SHORT)m->usButtonData > 0 ? MKB_CAPTURE_WHEEL_UP
+                                                                                 : MKB_CAPTURE_WHEEL_DOWN, 0);
+        }
     } else if (ri->header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD *k = &ri->data.keyboard;
         UINT vk = k->VKey, side = 0;
@@ -935,6 +956,24 @@ int mkb_in_use(void)
     if (!mkb_enabled() || !InterlockedCompareExchange(&s_active, 0, 0))
         return 0;
     return InterlockedCompareExchange(&s_kbm_last, 0, 0) != 0;
+}
+
+void mkb_capture_start(int on)
+{
+    InterlockedExchange(&s_cap_on, 0);
+    InterlockedExchange(&s_cap_key, 0);
+    if (on)
+        InterlockedExchange(&s_cap_on, 1);
+}
+
+int mkb_capture_key(void)
+{
+    LONG k;
+
+    if (!InterlockedCompareExchange(&s_cap_on, 0, 0))
+        return 0;
+    k = InterlockedExchange(&s_cap_key, 0);
+    return k && mkb_enabled() && InterlockedCompareExchange(&s_active, 0, 0) && game_is_foreground() ? (int)k : 0;
 }
 
 const char *mkb_bound_key(const char *name, int n)

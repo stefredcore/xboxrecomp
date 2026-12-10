@@ -27,6 +27,13 @@ void  gpu_present_set_aspect(float aspect);
  * as the TV encoder's flicker filter; 0 is off. A shared frame's rows are the
  * lines of gpu_present_shared, however much larger it is drawn. */
 void  gpu_present_set_flicker(float weight);
+/* Present waits for the vblank (1) or shows at once (0); from the next frame.
+ * Starts as RECOMP_PRESENT_VSYNC says. Any thread. */
+void  gpu_present_set_vsync(int on);
+/* An outline of the largest rectangle of shape aspect (width / height) that
+ * fits the window, over the frame, for ms milliseconds: to show where a
+ * picture of that shape will reach. Any thread. */
+void  gpu_present_show_outline(float aspect, uint32_t ms);
 /* The DAC's gamma ramp (256 red, 256 green, 256 blue) every shown pixel goes
  * through before the flicker filter; identity until set. Any thread. */
 void  gpu_present_set_gamma(const uint8_t ramp[768]);

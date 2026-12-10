@@ -77,7 +77,11 @@ static int           s_auto_enter_ms = -1;
  * thread is never reading the one being filled. */
 static uint32_t     *s_present[2];
 static volatile LONG s_present_idx = -1;   /* -1 until the first flip */
-static HANDLE s_flip_event;                /* RECOMP_PRESENT_VSYNC=0: a new frame */
+static HANDLE s_flip_event;                /* a new frame, waited for without vsync */
+static volatile LONG s_no_vsync;           /* RECOMP_PRESENT_VSYNC=0, or vsync turned off */
+static int s_full;                         /* borderless fullscreen (F11) */
+static uint32_t s_flicker_level;           /* the flicker filter as the title set it */
+#define WM_FB_FULLSCREEN (WM_APP + 0x46)   /* wParam: fullscreen or not */
 
 /* The same frame at a back end's larger size, on the GPU, for each of the
  * two (handle NULL: none), and how to resolve it (aa_mode). */
@@ -284,7 +288,34 @@ void xbox_FramebufferWindowSetFlicker(uint32_t level)
     const char *e = getenv("RECOMP_FLICKER_FILTER");
     if (level > 5)
         level = 5;
+    s_flicker_level = level;
     gpu_present_set_flicker(e && e[0] == '0' ? 0.0f : (float)level / 20.0f);
+}
+
+void xbox_FramebufferWindowFlickerAgain(void)
+{
+    xbox_FramebufferWindowSetFlicker(s_flicker_level);
+}
+
+/* Without vsync the window's loop waits for a new frame (s_flip_event), with
+ * it Present waits for the vblank. */
+void xbox_FramebufferWindowSetVsync(int on)
+{
+    InterlockedExchange(&s_no_vsync, !on);
+    gpu_present_set_vsync(on);
+}
+
+void xbox_FramebufferWindowShowOutline(float aspect, uint32_t ms)
+{
+    gpu_present_show_outline(aspect, ms);
+}
+
+/* Switched on the window's own thread, as F11. */
+void xbox_FramebufferWindowSetFullscreen(int on)
+{
+    HWND h = s_fb_hwnd;
+    if (h)
+        PostMessageA(h, WM_FB_FULLSCREEN, (WPARAM)(on != 0), 0);
 }
 
 /* The DAC's gamma ramp: what D3D's SetGammaRamp writes through the palette
@@ -589,10 +620,9 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
  * gpu_present.c; both presenters letterbox to any size.) */
 static void fb_toggle_fullscreen(HWND h)
 {
-    static int full;
     static RECT saved;
     static LONG_PTR saved_style;
-    if (!full) {
+    if (!s_full) {
         MONITORINFO mi;
         mi.cbSize = sizeof mi;
         if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
@@ -603,12 +633,12 @@ static void fb_toggle_fullscreen(HWND h)
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
+        s_full = 1;
     } else {
         SetWindowLongPtrA(h, GWL_STYLE, saved_style);
         SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
                      saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
+        s_full = 0;
     }
 }
 
@@ -623,6 +653,11 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    if (m == WM_FB_FULLSCREEN) {
+        if ((int)w != s_full)
+            fb_toggle_fullscreen(h);
+        return 0;
+    }
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
@@ -999,13 +1034,13 @@ static DWORD WINAPI fb_thread(LPVOID unused)
          * as it is published, rather than at the next 16 ms sleep; the
          * timeout keeps messages and a PVIDEO frame going without flips. */
         const char *vs = getenv("RECOMP_PRESENT_VSYNC");
-        if (vs && vs[0] == '0')
-            s_flip_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        s_no_vsync = vs && vs[0] == '0';
+        s_flip_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     }
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
         int paced = 0;
-        if (s_flip_event)
+        if (s_no_vsync && s_flip_event)
             WaitForSingleObject(s_flip_event, 16);
         fb_handoff_shown(hwnd, 0);
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -1126,7 +1161,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 fflush(stderr);
             }
         }
-        if (!paced && !s_flip_event)
+        if (!paced && !(s_no_vsync && s_flip_event))
             Sleep(16);                  /* D3D11's Present waited for vsync */
     }
 
