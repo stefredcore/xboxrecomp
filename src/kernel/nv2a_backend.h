@@ -203,7 +203,18 @@ typedef struct {
     void (*sync)(void);
     /* NV2A_BACKEND_CAP_* the back end handles; 0 for none. */
     uint32_t caps;
+    /* Optional. Visibility tests (D3D's Begin/EndVisibilityTest): the pixels
+     * that pass the depth test while counting is on. The back end draws them,
+     * so only it can count them; without this every test reports 0 pixels.
+     * op is an NV2A_ZPASS_*; the return value matters for REPORT only: the
+     * pixels counted since the last CLEAR, at the title's resolution. */
+    uint32_t (*zpass)(int op);
 } Nv2aBackend;
+#define NV2A_ZPASS_CLEAR  0   /* CLEAR_REPORT_VALUE */
+#define NV2A_ZPASS_ON     1   /* SET_ZPASS_PIXEL_COUNT_ENABLE 1 */
+#define NV2A_ZPASS_OFF    2   /* SET_ZPASS_PIXEL_COUNT_ENABLE 0 */
+#define NV2A_ZPASS_REPORT 3   /* GET_REPORT */
+#define NV2A_BACKEND_HAS_ZPASS 1   /* Nv2aBackend.zpass */
 
 /* Vertex-program batches arrive untransformed (Nv2aProgramBatch). */
 #define NV2A_BACKEND_CAP_PROGRAM 0x1u
