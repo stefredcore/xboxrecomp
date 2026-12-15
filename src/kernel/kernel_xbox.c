@@ -74,6 +74,7 @@ XBOX_ANSI_STRING xbox_XeImageFileName = {
 static XBOX_LAUNCH_DATA_PAGE g_launch_data_page = {0};
 XBOX_LAUNCH_DATA_PAGE* xbox_LaunchDataPage = &g_launch_data_page;
 
+
 /* ============================================================================
  * Section Loading
  *
@@ -222,12 +223,27 @@ static int console_is_pal(void)
  * 480p, 0x100000 letterbox, 0x400000 PAL 60 Hz. A title that supports 16:9
  * draws for a widescreen TV when the first is set. RECOMP_VIDEO_FLAGS=<n>
  * (hex with 0x) answers that; unset, the value this file always gave, which
- * reads as none of them. */
+ * reads as none of them, unless RECOMP_VIDEO_WIDESCREEN=1 or RECOMP_VIDEO_480P=1
+ * asks for upstream's opt-in modes. */
 static ULONG video_flags(void)
 {
     const char *e = getenv("RECOMP_VIDEO_FLAGS");
-    return e && *e ? (ULONG)strtoul(e, NULL, 0)
-                   : XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV;
+    const char *widescreen = getenv("RECOMP_VIDEO_WIDESCREEN");
+    const char *progressive = getenv("RECOMP_VIDEO_480P");
+    ULONG flags;
+
+    if (e && *e)
+        return (ULONG)strtoul(e, NULL, 0);
+    if (!(widescreen && strcmp(widescreen, "1") == 0)
+            && !(progressive && strcmp(progressive, "1") == 0))
+        return 0x00000003;   /* the low bits this file always gave: none a title reads */
+    /* Upstream's opt-in modes: NTSC 4:3, 480i at 60 Hz plus what is asked. */
+    flags = XC_VIDEO_FLAGS_60Hz;
+    if (widescreen && strcmp(widescreen, "1") == 0)
+        flags |= XC_VIDEO_FLAGS_WIDESCREEN;
+    if (progressive && strcmp(progressive, "1") == 0)
+        flags |= XC_VIDEO_FLAGS_HDTV_480p;
+    return flags;
 }
 
 #define XC_FACTORY_AV_REGION    0x103
@@ -285,7 +301,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* video_flags: by default none a title reads */
+        /* NTSC 4:3, 480i at 60 Hz unless the host advertises opt-in modes. */
         if (ValueLength >= sizeof(ULONG)) {
             *(PULONG)Value = video_flags();
             if (Type) *Type = 4; /* REG_DWORD */
@@ -428,6 +444,11 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
 ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)
 {
     (void)Verify;
+    /* RECOMP_ETH_LINK=0: no cable. With a link and no NIC model behind it,
+     * XNet's DHCP waits out its timeouts. */
+    const char *e = getenv("RECOMP_ETH_LINK");
+    if (e && e[0] == '0')
+        return 0;
     /* Return link up, 100 Mbps, full duplex */
     return 0x01; /* XNET_ETHERNET_LINK_ACTIVE */
 }

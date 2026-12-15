@@ -27,9 +27,21 @@ CASES = (
     # Trig range, remainder, scale and exp/log edge cases; fisttp chops.
     "fsin", "fcos", "fptan", "f2xm1", "fyl2xp1", "fprem", "fscale", "fisttp",
     "seq_fptan",
+    # FXTRACT's split and its zero, infinity and NaN responses.
+    "fxtract",
     # SSE conversions under MXCSR, rcp/rsqrt estimates, SSE2 scalar doubles.
     "cvts", "cvtt", "cvtps", "cvtpi", "rcp", "rsqrt", "addsd", "subsd",
     "mulsd", "divsd", "minsd", "maxsd", "sqrtsd", "comisd", "ucomisd",
+    # A narrow immediate's carry, zero and sign after add, sub, adc and sbb.
+    *(f"int_{op}_m1{width}_{form}{cc}" for op in ("add", "sub", "adc", "sbb")
+      for width in (8, 16) for form in ("j", "set")
+      for cc in ("b", "ae", "e", "ne", "s", "ns")),
+    # Integer flags: OF, PF and the signed conditions after each setter.
+    "int_cmp8_j", "int_cmp32_j", "int_cmp_imm16_j", "int_test_self8_j",
+    "int_add8_j", "int_add32_j", "int_sub8_j", "int_sub16_j", "int_and32_j",
+    "int_or8_j", "int_xor16_j", "int_adc8_j", "int_sbb32_j", "int_neg8_j",
+    "int_neg32_j", "int_shr_18_j", "int_sar_116_j", "int_sub32_clobber_j",
+    "int_shl_1",
 )
 
 

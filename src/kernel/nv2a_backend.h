@@ -229,6 +229,15 @@ void nv2a_backend_register(const Nv2aBackend *backend);
  * must not write guest memory. */
 int nv2a_backend_shadow(void);
 #define NV2A_BACKEND_HAS_SHADOW 1
+/* Register a back end that must synchronize a surface into guest memory
+ * before the flip's window snapshot or framebuffer dump. present_sync runs
+ * synchronously on the executor thread and must complete pending GPU work and
+ * readback before returning; it must not present a window. flip still runs
+ * after the snapshot and dump. A NULL present_sync disables synchronization;
+ * a NULL backend removes both registrations. A later nv2a_backend_register
+ * call replaces both registrations. */
+void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
+                                             void (*present_sync)(void));
 
 /* Decode a whole texture to 0xAARRGGBB, row-major, width*height entries.
  * Handles every format the executor can sample (swizzled, linear, DXT).

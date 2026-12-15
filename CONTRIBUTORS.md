@@ -265,6 +265,28 @@ direction.
   of SSE2 scalar ops. All of them were found with `tools/recomp/fpdiff.py`, which
   runs a snippet lifted and on the CPU and compares the two.
 
+*v0.17.0 — #197 split into its parts, and the flag cost answered (#276-#280, #309-#311)*
+- **Flags across calls, at +0.07% instead of +32.7% (#311)** — a helper that
+  answers in ZF or CF lost them at the call. #197 published flags at every
+  boundary and made generated C a third larger; this version publishes only
+  where the far side reads them: 86 sites in 45 of DOA2U's 15,339 functions.
+- **Narrow immediates read at full width (#278)**, **OF and PF with no rule
+  after `adc`, `sbb`, `neg` and shifts by one (#276)**, **unmasked shift
+  counts, narrow `mul` writing EDX, and `fnsave` (#277)** — each checked
+  against the CPU through fpdiff's new integer harness, nearly 3 million
+  vectors for the flag consumers alone.
+- **Dead bytes lifted as code (#279)** — a table after a tail jump became a
+  `jo` on `_flags`.
+- **A stale general-purpose EBP across calls (#280)**, found in a DOA3
+  geometry helper.
+- **A lone switch arm before a null slot (#310)** and **`wbinvd` (#309)**.
+
+*v0.18.0*
+- **Pinnable x87 transcendentals (#335)** for netplay and rollback, **jumps past inline tables resynced (#275)** — Dead or Alive 3's character select — and **a decode cache (#336)** that cuts the recomp stage by a third.
+
+*v0.19.0*
+- **Jump tables read past a null slot (#397)** — DOA2U's lobby settings.
+
 ### DarthSidious666 — [@DarthSidious666](https://github.com/DarthSidious666)
 - **Implemented the missing `tools/abi_analysis` (#6)** — the pipeline had a
   hole in it: `tools.recomp` looked for `abi_functions.json`, warned when it
@@ -403,6 +425,9 @@ direction.
 - **Scoped the macOS port (#19)** — an accurate, specific list of what stands
   in the way (`MAP_FIXED_NOREPLACE`, `memfd_create`, `GlobalMemoryStatusEx`,
   SDL2/epoxy) rather than a request, which is the useful kind of issue.
+  And closed the loop on it: a fresh macOS install of v0.15.0 ran
+  Burnout 3 through boot, the EA, Criterion and RenderWare logos to its title
+  screen, with the keyboard working.
 
 - **The Xbox memory model on a POSIX host (#60)** — and five bugs found by
   making it actually run. The sentinel bug: `for (i = 0; try_bases[i] != 0 || i
@@ -424,6 +449,19 @@ direction.
 - **`test_unmangled_names_are_rejected` asserted a fact about Windows (#61)** —
   `onexit` is a Microsoft CRT name and free everywhere else, so the negative
   control demanded a compile failure that could not happen off MSVC.
+
+*v0.17.0*
+- **POSIX HANDLEs as table indices (#241)** — a handle was the object pointer,
+  so `KeWaitForSingleObject`'s cast of a guest KEVENT locked a mutex inside
+  guest memory and Burnout 3 faulted before its title screen. Making handles
+  checkable then exposed two silent bugs: priority calls that never did
+  anything, and a multiple-object wait that timed out on a bad handle instead
+  of failing.
+- **`RECOMP_RASTER_THREADS` on POSIX (#242)** — documented, and silently one
+  thread: 110 → 278 Mpx/s on an M4.
+
+*v0.18.0*
+- **Case folding on every host (#317)**, **`FILE_NON_DIRECTORY_FILE` on POSIX (#316)**, and **six regression tests no longer Windows-only (#313)**.
 
 ### GTTeancum — [@GTTeancum](https://github.com/GTTeancum)
 Fourteen fixes in two days, found by driving a real title through the pipeline
@@ -782,6 +820,15 @@ DirectSound and USB stack. Developed with Claude Code.
   Making the walk opt-in came from its own Burnout 3 run, which found D3D's
   fence wait sleeping on an interrupt the runtime never raises.
 
+*v0.17.0*
+- **Case-insensitive file names on POSIX (#248)**, **read-only truncation
+  denied (#245)**, **delete logging (#246)** and **`RECOMP_WAIT_LOG` (#247)**.
+- **Texture filtering in the CPU rasteriser (#253)** and **strip winding
+  (#249)**, both opt-in, with costs measured per path.
+- **The conformance suite skipped silently on Visual Studio 18 (#250)**, and
+  **every `RECOMP_*` switch on one page (#251)**: 51 had been undocumented.
+- **`movsx` from `bp`/`sp` pinned by a test (#244).**
+
 ### Vlad Yanhursky — [@vyanhursky](https://github.com/vyanhursky)
 Five fixes extracted from a *Def Jam* bring-up fork, each with a fixture that
 fails on the old code and a real-CPU conformance case where one applies.
@@ -830,6 +877,25 @@ fails on the old code and a real-CPU conformance case where one applies.
   adopter, checked byte for byte against v0.14.0 over 224k states.
 - **The `g_eflags` gap in the interrupt snapshot**, from the #186/#192 test
   notes, is fixed in v0.15.0.
+
+*v0.17.0*
+- **The disasm step went from 516 s to 92 s on Def Jam (#255, fixing #254)**
+  — v0.14.0's callback probes re-decoded every gap from scratch, 25 million
+  Capstone decodes; output is byte-identical.
+- **Def Jam's audio clicks and holes (#261, #264)** — a shared page read as
+  RAM played stray bytes (386-422 clicks in 330 s, now 1), and DirectSound's
+  own sequencer restart left about 1,300 one-slice silences (now 1).
+- **Executor speed-ups (#272, #273, #274)** — vertex programs decoded once,
+  constant uploads off the general dispatch, combiner shaders compiled once
+  per text.
+- **The README's ports table (#256).**
+
+*v0.18.0*
+- **Heap pages named by their RAM-mirror alias (#286)** — the Def Jam music crackle — reworked with cross-title testing from rtaranu and maxiumpro.
+
+*v0.19.0*
+- **XAudio2 at 6 × 512 by default (#344)**, closing their own #259: the
+  fullscreen crackle measured as about 400 holes in 330 s, now 5.
 
 ### Leonardo Valdes Arteaga — [@eolandro](https://github.com/eolandro)
 - **The runtime did not build with GCC on Linux (#172)** — the VEH code
@@ -899,6 +965,13 @@ split from one fork into topic PRs with an index (#184).
   - the CLEAR_RECT rule in #212 and #222, each tested on Burnout 3 and
     BLiNX 2 before suggesting it.
 
+*v0.17.0*
+- **The gap sweep cut alias bodies apart (#262)** — a vtable-only method lost
+  three of its four switch arms, and loop tails became calls.
+- **`RECOMP_VBLANK=0` gave the paced schedule (#263)** with the dispatch gate
+  on, and a Finder-launched macOS title ran out of file descriptors at its
+  ~247th open.
+
 ### nworkers — [@nworkers](https://github.com/nworkers)
 Found on *Jet Set Radio Future*.
 
@@ -911,6 +984,14 @@ Found on *Jet Set Radio Future*.
 - **Branches out of alias bodies (#199)** — a vtable-only dispatcher branched
   past its own `ret` into a gap the disassembler never claimed, and each call came
   back 12 bytes short on the stack.
+- **Vtable methods that never reach a `ret` in their own gap (#236)** — 103 of
+  JSRF's methods were refused by the closed-body proof: guarded vcall tails,
+  dispatchers whose switch arms are other methods, and error paths that leave
+  by a `jmp` to a helper nobody had found. Three of them stopped the attract
+  demo. Each refusal was measured and sorted by shape before any code changed.
+  Along the way: MSVC's byte index table, parked after a dword jump table,
+  was read as one more arm, and v0.15.0 had accepted eight such data words as
+  function entries.
 
 ### LeandroSSB — [@LeandroSSB](https://github.com/LeandroSSB)
 Found while bringing up *Black* (Criterion, XDK 5849).
@@ -927,6 +1008,11 @@ Found while bringing up *Black* (Criterion, XDK 5849).
 - **A mouse and keyboard pad (#205)**, opt-in with `RECOMP_MKB` on Windows:
   raw-input mouse movement becomes stick deflection, WASD and buttons merge on
   top of a real pad, and F9 toggles capture.
+
+*v0.17.0*
+- **The MMX and SSE float helpers as intrinsics (#258)** and **`RECOMP_CS_MODE=guest`
+  (#260)**, both split out of #222, the second with the review's three notes
+  fixed by keeping the classification in the lock's own bytes.
 
 ### Koen Hendriks — [@koenhendriks](https://github.com/koenhendriks)
 Found while bringing up *SSX 3* (PAL); see
@@ -949,6 +1035,9 @@ Found while bringing up *SSX 3* (PAL); see
 - **Rumble from the XID output report (#213).**
 - **Entry stubs (#207)**, opt-in: an unresolved target inside a function
   enters a copy of it.
+- **`RECOMP_MUTE` (#383)** silences the device and nothing else, and
+  **`xbox_FramebufferKeyPresses` (#384)** counts a hotkey's presses between
+  polls (v0.19.0).
 
 ### Matt Graham — [@MattSG](https://github.com/MattSG)
 - **PVIDEO overlay scanout (#220).** Bink's Xbox player draws movies through
@@ -960,6 +1049,19 @@ Found while bringing up *SSX 3* (PAL); see
   - volume changes ramp across the frame;
   - HRTF.
 
+*v0.17.0*
+- **The `tools.diff` family (#288, #293, #295, #296, #290, #289)** — trace
+  comparison, a deterministic fuzzer against Unicorn, record decoders, local
+  replay capture, register provenance and VA resolution — and the runtime
+  rings that feed it (#302, #303).
+- **Three kernel answers that were wrong (#291, #292, #294)** — the bare
+  `\Device\CdRom0`, a directory opened without the directory flag, and DVD
+  SCSI commands that reported success over the title's own heap bytes.
+
+*v0.18.0*
+- **Lifts that compiled to a comment (#329)** — xmm bitwise ops, `movq` on xmm and the x87 stack-pointer ops — with every remaining fallback now counted.
+- **`xiso unpack` path traversal (#322)**, and edge-case fixes across `func_id`, `rtti` and `abi_analysis` (#323-#328), each with a test that fails on the old code.
+
 ### Madiyar — [@kaskabayev](https://github.com/kaskabayev)
 - **XDK register constants cut `.text` functions (#234).** D3D's NV2A
   constants equal `.text` addresses, and the immediate-reference pass took
@@ -967,6 +1069,139 @@ Found while bringing up *SSX 3* (PAL); see
   `--skip-library-immediates` stops it.
 - **NOTICE entries for the xemu-derived NV2A core, NV2A state and APU
   headers (#233).**
+
+### bertibertig — [@bertibertig](https://github.com/bertibertig)
+Found on *SSX 3* (PAL) on Linux.
+
+- **The POSIX file backend ignored `RootDirectory` (#237).** XAPI's save code
+  opens the save directory, then each file in it by its bare name
+  (`Data.ssx`). The Win32 backend joined the name to the handle's path; the
+  POSIX one sent it through the path table alone, so overwriting a save
+  failed with `STATUS_OBJECT_PATH_NOT_FOUND` and the game said "Unable to
+  save". Came with a cross-platform test that fails 3 of 9 checks without
+  the fix.
+
+### Tzeentchnet — [@Tzeentchnet](https://github.com/Tzeentchnet)
+- **Reported that `XC_VIDEO` sat in the wrong half-word (#301)** — XAPI reads
+  `raw >> 16 & 0x5F`, so every title saw 0. The report came with the EEPROM
+  bit layout, two independent sources and the policy questions to settle
+  first; the fix followed it directly.
+- **Extra thunks that weren't ordinals (#297)**, **mono HRTF voices copied
+  to both channels (#298)**, and **torn framebuffer snapshots (#300)**.
+- **SDL controllers that couldn't hotplug (#305)**, **a pre-snapshot backend
+  readback (#285)**, and **`XBOXRECOMP_BUILD_D3D8` (#304)** for embedders
+  without libepoxy.
+- **`PMADDWD` overflow (#284)**, **the MMX test on ARM64 (#283)** and **the
+  unimplemented-instruction report's wording (#299)**.
+
+*v0.18.0*
+- **The NV2A fake-backend fixture and contract test (#319)**, the first step agreed on #306; **opt-in widescreen and 480p EEPROM flags (#320)**; and **carry tracking for `fcmov` (#314)**.
+
+### maxiumpro — [@maxiumpro](https://github.com/maxiumpro)
+Found on *Kung Fu Chaos*; see
+[kungfuchaos-recomp](https://github.com/maxiumpro/kungfuchaos-recomp).
+
+- **Thread priorities never took effect (#267)** — `Ke{Set,Query}BasePriorityThread`
+  passed the guest object's address to Windows as a thread handle, so every
+  call failed.
+- **Kung Fu Chaos in the ports table (#271).**
+
+*v0.18.0*
+- **Large free heap blocks split (#268)** — Kung Fu Chaos ran out of heap after a cancelled load.
+
+### Raajik — [@Raajik](https://github.com/Raajik)
+Found bringing up *SSX On Tour* on Linux.
+
+- **`NtSetTimerEx` never armed the timer (#265)** — it returned success, so
+  the game's 60 Hz frame clock never ticked, saves never finished and the
+  intro stayed on its first frame. Synchronization timers now auto-reset, and
+  the POSIX shim honours a timer's period.
+
+### Silas Godoy — [@sigods](https://github.com/sigods)
+- **Trapped MMIO on Linux x86-64 (#252)** — #191 decoded faults only on
+  arm64, so a title there saw no USB controller and no APU. Found on *Otogi*.
+
+### christianbemerson — [@christianbemerson](https://github.com/christianbemerson)
+- **A guest `isatty` replaced libc's (#281)**, crashing Linux startup.
+- **`RECOMP_FULLSCREEN` in the SDL presenter (#282).**
+
+### rtaranu — [@rtaranu](https://github.com/rtaranu)
+Found across *Splinter Cell*, *Dead or Alive Xtreme Beach Volleyball*, *MechAssault*, *Halo*, *Fable* and *Burnout 3*, and a regular tester of other people's PRs on the same titles.
+
+*v0.18.0* — twelve PRs:
+
+- **Memory at the console's grain (#331, #330, #337)** — 64 KB-aligned virtual addresses (Splinter Cell's level table freed into the wrong Unreal pool), heap slots that keep their address (DOAX's movie hiss), and reused contiguous pages that come back writable.
+- **The voice processor (#341, #340, #334, #342)** — one 32-sample frame at a time, idle-voice traps that take turns (MechAssault's mission-load hang), an atomic `voice_set_mask`, and `RECOMP_APU_SSL_ADVANCE`.
+- **NV2A (#343, #332)** — 2D quads with RHW 0, and a colour clear that counts as drawing, which brought back Splinter Cell's Bink intro.
+- **Disassembler (#338, #339, #333)** — jump tables indexed from slot 1, `not_function` seeds, and observed seeds in the cache key.
+- **Found the OHCI break in #286** before it merged, with the four-line fold that fixed it, and measured #336 and #275 for regressions.
+
+*v0.19.0* — thirty-one PRs, most of them D3D's fixed-function pipeline taught
+to the executor, found on *Splinter Cell*, *Halo*, *Fable* and *Burnout 3*:
+- **The fixed function**: inline batches transformed (#359), emission and
+  ambient from the vertex (#362), texture matrices and texgen (#363, #364),
+  w divided as D3D's programs do (#372), perspective-correct colour and fog
+  (#376), and a near clip that keeps a far corner's weight (#394).
+- **Shadow maps (#373, #374, #375)** — depth textures with the shadow compare,
+  depth buffers read back as colour, and polygon offset; Splinter Cell's lamps
+  cast shadows.
+- **The pushbuffer**: a ring wrap that follows the title's JUMP (#369), a scan
+  that stays inside the window (#368), indices in runs (#365), and software
+  methods trapped to the title's graphics interrupt (#377).
+- **Kernel**: TryEnter on Enter's lock (#379), a lost critical-section wakeup
+  (#382), a new thread's own IRQL (#396), 32 worker stacks (#378), cached
+  read-only opens (#366), async read positions (#393), `RECOMP_ETH_LINK` (#381).
+- **The pipeline**: `--split-functions` (#392), one decode per function
+  (#391), cheaper disassembler probes (#390) and fpdiff (#385), and tests
+  that run in parallel (#386, #395). AY8 textures, oPos.w and the APU's
+  `FEDECMETH` (#360, #361, #367) round it out.
+- **Reviewed others' work with captures**: the strip-winding fault in #222's
+  culling, and #231 measured on three titles.
+
+### Daniel Freitas — [@danfreitas97](https://github.com/danfreitas97)
+- **The utility drive's cluster size (#321)** — XAPI formats the cache partition with the size the XBE's init flags ask for and then checks it, so *Turok: Evolution*, which asks for 64 KB, exited at boot.
+
+### Jaws — [@Jawschamp](https://github.com/Jawschamp)
+- **`cmpxchg8b` as one 64-bit compare-and-swap (#351)** — it lifted to
+  nothing, so `InterlockedCompareExchange64` and SList retry loops spun or
+  believed they had won.
+- **FPU state save and restore (#353)** — `fninit`, `fnstenv`/`fldenv`,
+  `fxsave`/`fxrstor` and `fxtract`, checked against the CPU, plus the `fnsave`
+  tag word and reserved bits.
+- **`pminub`, `pmaxub`, `pmulhuw` and `maskmovq` (#350)** on MMX registers.
+- **`-lm` after the sources (#345)**, and math macros that expand to
+  builtins caught, so the compiled tests pass on Debian and Ubuntu.
+- **`tools.new_game --toml` (#352)** — a starter `game.toml` for
+  xboxrecomp-cli, from the #223 proposal.
+
+### WNB — [@WNBDEV](https://github.com/WNBDEV)
+Found with the conformance fuzzer.
+- **Narrow `div`/`idiv`, `cwd`, register `xadd`, and CF after `rol`/`ror`
+  (#348)** — 8- and 16-bit divides wrote all of EAX and EDX; the others were
+  silent no-ops or a stale carry. The fix for most of #318.
+- **`mov edi, edi` filler before a switch table (#347)** no longer cuts the
+  function short; *Alter Echo* froze loading a save.
+- **Conformance on a 64-bit Linux host (#349)** with gcc multilib, no Docker
+  image needed.
+
+### Eric Moffett — [@moff3tt](https://github.com/moff3tt)
+- **APU methods held while the front end is trapped (#387)**, and a
+  self-linked idle voice cut out of its list — *JSRF*'s level music dropped out
+  and the game froze after a few minutes; *Halo* hits it too.
+- **Pad movies (#389)** — frame-keyed record and replay with checkpoints, so
+  a played session becomes a regression test.
+- **Cheaper vblank-ack checks and Ke shadow scans (#388).**
+
+### Nicholas — [@Mr-NET247](https://github.com/Mr-NET247)
+- **Far-plane depth rounding (#355)** — Burnout 3's movies streaked where
+  pixels at z = 0xFFFFFF rounded past the far plane.
+- **Boot audio on macOS (#356)** — an empty device at open and coalesced
+  waits on the APU thread.
+
+### Toys0125 — [@Toys0125](https://github.com/Toys0125)
+- **Register-combiner fast paths (#354)** for the three most common
+  programs, proven bit for bit against the interpreter over 329,760 cases;
+  about 30% more frames in *Crash Tag Team Racing*.
 
 ---
 
@@ -1040,6 +1275,24 @@ Found while bringing up *SSX 3* (PAL); see
 
   All three are fixed in v0.15.0 (#235 and its follow-up). The report kept
   its one unproven workaround clearly apart from the fixes.
+
+### Dean K Pearce — [@dean-k-pearce](https://github.com/dean-k-pearce)
+- **Found that `div` and `idiv` lifted as 32-bit at every width (#318)** by
+  running 5,775 mul/imul/div/idiv cases on a real CPU against the lifted C.
+  The report also caught a second bug, which #348 did not cover: the 32-bit
+  form read its divisor again after the quotient replaced EAX, so `div eax` gave
+  the wrong remainder and `div [eax+8]` crashed. It explained why random
+  testing misses narrow divides (they nearly always fault), which is why the
+  fix's tests pick their inputs.
+
+### Endlesscorpse — [@Endlesscorpse](https://github.com/Endlesscorpse)
+- **Traced *Black*'s constant crackle and slow movies to DirectSound's DSP
+  watchdog (#127)**. Nothing loads the DSPs' P memory on reset, so the check
+  of EP P:6 against `0xCCCCCC` failed on every pass and reset both DSPs about
+  60 times a second, each reset stalling 10 ms. The report also found the
+  unlocked APU register path and a hardware renderer's stale readback
+  corrupting DirectSound, and measured readback cost for the backend contract
+  (#380).
 
 ---
 

@@ -21,6 +21,7 @@
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
 #include "nv2a/nv2a_mmio_hook.h"
+#include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -657,8 +658,13 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32) && (defined(__aarch64__) \
+        || (defined(__x86_64__) && defined(__linux__)))
+#if defined(__aarch64__)
 #include "../platform/mmio_decode_a64.h"
+#else
+#include "../platform/mmio_decode_x86_64.h"
+#endif
 #include <sys/mman.h>
 static size_t g_ac97_hsize;    /* host page: 16 KB on arm64 Darwin */
 
@@ -706,8 +712,15 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
         __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
         return 0;
     }
-    ok = mmio_emulate_a64((ucontext_t *)ucv, (uint32_t)(fault - (uintptr_t)g_ac97_page),
+#if defined(__aarch64__)
+    ok = mmio_emulate_a64((ucontext_t *)ucv,
+                          (uint32_t)(fault - (uintptr_t)g_ac97_page),
                           g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+#else
+    ok = mmio_emulate_x86_64((ucontext_t *)ucv,
+                             (uint32_t)(fault - (uintptr_t)g_ac97_page),
+                             g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+#endif
     if (ok)
         ac97_clear_reset_bits();
     mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
@@ -725,7 +738,8 @@ static void ac97_arm_write_trap(void)
 
     if (!g_mcpx_memory || g_ac97_page)
         return;
-#if !defined(_WIN32) && !defined(__aarch64__)
+#if !defined(_WIN32) && !defined(__aarch64__) \
+        && !(defined(__x86_64__) && defined(__linux__))
     /* No POSIX decoder for this host's stores: a trapped write would be a
      * fault nothing services. Leave the page writable. */
     (void)old;
@@ -837,19 +851,19 @@ int xbox_VehMmioFault(void *exception_pointers)
     return 0;
 }
 #else
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
 extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
                                        uint32_t fault_xbox_va, int is_write);
 #endif
 
 /* POSIX: call from the title's SIGBUS/SIGSEGV handler (SA_SIGINFO) with its
  * ucontext_t * and si_addr; on 1, return from the handler and the thread
- * resumes after the emulated instruction. APU, then AC'97, then OHCI. Only
- * arm64 hosts have a decoder; elsewhere nothing is trapped and this returns
- * 0. */
+ * resumes after the emulated instruction. APU, then AC'97, then OHCI. Linux
+ * arm64 and Linux x86-64 have decoders; elsewhere nothing is trapped and this
+ * returns 0. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
     uint32_t va;
 
     if (!mmio_fault_va(fault, &va))
@@ -1386,6 +1400,10 @@ static void framebuffer_probe_tick(void)
 #define NV2A_ACK_PMC_INTR_PCRTC     (1u << 24)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
+/* The software-method trap's bits (below), which its acknowledgement owns. */
+#define NV2A_ACK_PGRAPH_INTR        0x400100u
+#define NV2A_ACK_PMC_INTR_PGRAPH    (1u << 12)
+static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
 
 /* Clear the request bits "hardware" would clear on its own.
  *
@@ -1418,13 +1436,14 @@ static int flip_hold_pfb(void)
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    int held = -1;  /* xbox_VblankAckHeld(), asked for at most once */
 
     if (!regs)
         return;
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-        uint32_t mask = NV2A_ACK[i].busy_mask;
+        uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
         if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH && flip_hold_pfb())
             continue;
         /* Once the vblank is delivered its two bits belong to the
@@ -1432,16 +1451,42 @@ static void nv2a_ack_busy_bits(int flip_held)
          * DPC's ack. Cleared here too, a pass that landed between the
          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
          * from the DPC: no ack, no count, and the title's present at
-         * vblank slipped a frame. */
-        if (xbox_VblankAckHeld()) {
+         * vblank slipped a frame.
+         *
+         * Asked only when a vblank bit is up, and once per call: this runs
+         * every 256 push-buffer words and on every kickoff, and the
+         * question reads the performance counter. Asked for each of the
+         * six registers on every call it was 11% of the executor thread
+         * in a JSRF level. */
+        if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+            vbl = NV2A_ACK_PMC_INTR_PCRTC;
+        else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            vbl = NV2A_ACK_PCRTC_INTR_VBLANK;
+        v = *r;
+        if (!(v & mask))
+            continue;
+        /* A vblank bit not up when read is left alone: if it came up since,
+         * it is a new vblank, and the next call asks about it. */
+        if (!(v & vbl))
+            mask &= ~vbl;
+        else {
+            if (held < 0)
+                held = xbox_VblankAckHeld();
+            if (held)
+                mask &= ~vbl;
+        }
+        /* With software-method traps on, PGRAPH_INTR is write-1-to-clear
+         * and only a trap sets it: its bits are the title's to acknowledge.
+         * (A write here would fault on its read-only page, too.) */
+        if (g_pgraph_trap_on > 0) {
+            if (NV2A_ACK[i].offset == NV2A_ACK_PGRAPH_INTR)
+                continue;
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
-                mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
-                mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
+                mask &= ~NV2A_ACK_PMC_INTR_PGRAPH;
         }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
-        if (*r & mask)
+        if (v & mask)
             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
     }
 }
@@ -1460,6 +1505,249 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
         return NULL;
     return (volatile uint32_t *)((char *)g_nv2a_memory + offset);
 }
+
+/* Software-method traps (RECOMP_PGRAPH_TRAP=1).
+ *
+ * D3D marks some pushbuffer points with a NO_OPERATION carrying a value. The
+ * GPU stops there, latches the method and value into PGRAPH_TRAPPED_ADDR and
+ * TRAPPED_DATA_LOW, and raises the graphics interrupt; D3D's handler reads
+ * them back and acknowledges by writing PGRAPH_INTR's bits back, which clears
+ * them. XDK 3925 flips this way: the handler queues the flip and the vblank
+ * DPC shows it and counts it, and Present waits on that count.
+ *
+ * PGRAPH_INTR is write-1-to-clear, and the aperture is plain memory, where
+ * the handler's write-back leaves the bits set: its DPC re-reads them and runs
+ * the same trap again. So with traps on, the PGRAPH page is read-only and a
+ * write to it single-steps, like the AC'97 page; a write to PGRAPH_INTR clears
+ * the bits it wrote. When none are left, PMC_INTR_0's PGRAPH bit drops and
+ * the waiting GPU thread goes on. Reads run at full speed. */
+#define PGRAPH_PAGE            0x400000u
+#define PGRAPH_INTR_OFF        0x100u
+#define PGRAPH_NSOURCE_OFF     0x108u
+#define PGRAPH_INTR_EN_OFF     0x140u
+#define PGRAPH_FIFO_OFF        0x720u
+#define PGRAPH_TRAPPED_ADDR    0x704u
+#define PGRAPH_TRAPPED_DATA    0x708u
+#define PGRAPH_INTR_NOTIFY     (1u << 0)
+#define PGRAPH_INTR_ERROR      (1u << 20)
+#define PGRAPH_NSOURCE_NOTIFY  (1u << 0)
+#define PMC_INTR_PGRAPH        (1u << 12)
+
+#if defined(_WIN32)
+static char *g_pgraph_page;
+static CRITICAL_SECTION g_pgraph_cs;          /* the page's open window */
+static HANDLE g_pgraph_acked;
+static RECOMP_TLS int s_pg_stepping;
+static RECOMP_TLS uint32_t s_pg_intr_before;
+static RECOMP_TLS int s_pg_intr_write;
+static volatile LONG g_pgraph_fifo_gate;      /* the FIFO was open at the raise */
+
+#define PG_REG(off) (*(volatile uint32_t *)(g_pgraph_page + (off)))
+
+/* The trap is over once PGRAPH_INTR is empty and the title has let the FIFO
+ * into PGRAPH again. Its handler closes NV_PGRAPH_FIFO for the whole
+ * service and reads what the pushbuffer left in the registers after the
+ * acknowledgement: a walker resumed at the acknowledgement overwrites them
+ * with the next frame's. Read under the page's lock: while a write steps,
+ * PGRAPH_INTR holds the value written, not what it leaves. */
+static int pgraph_trap_over(void)
+{
+    int over;
+
+    EnterCriticalSection(&g_pgraph_cs);
+    over = !PG_REG(PGRAPH_INTR_OFF)
+           && (!g_pgraph_fifo_gate || (PG_REG(PGRAPH_FIFO_OFF) & 1));
+    LeaveCriticalSection(&g_pgraph_cs);
+    return over;
+}
+
+/* PGRAPH_INTR has just changed to v: PMC_INTR_0 follows. */
+static void pgraph_intr_settled(uint32_t v)
+{
+    volatile LONG *pmc = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0);
+
+    if (!v)
+        InterlockedAnd(pmc, (LONG)~PMC_INTR_PGRAPH);
+}
+
+static LONG CALLBACK pgraph_write_veh(PEXCEPTION_POINTERS ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    DWORD old;
+
+    if (code == EXCEPTION_SINGLE_STEP && s_pg_stepping) {
+        s_pg_stepping = 0;
+        if (s_pg_intr_write) {
+            /* What the write left is what it wrote: those bits clear. */
+            uint32_t v = s_pg_intr_before & ~PG_REG(PGRAPH_INTR_OFF);
+            PG_REG(PGRAPH_INTR_OFF) = v;
+            pgraph_intr_settled(v);
+        }
+        if (pgraph_trap_over())
+            SetEvent(g_pgraph_acked);
+        VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+        LeaveCriticalSection(&g_pgraph_cs);
+        ep->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION
+            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
+        uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+        uintptr_t base = (uintptr_t)g_pgraph_page;
+
+        if (fault < base || fault >= base + 0x1000)
+            return EXCEPTION_CONTINUE_SEARCH;
+        /* Held until the step: one write at a time, and none beside the
+         * GPU thread's raise. */
+        EnterCriticalSection(&g_pgraph_cs);
+        if (!VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old)) {
+            LeaveCriticalSection(&g_pgraph_cs);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        s_pg_intr_write = fault + 4 > base + PGRAPH_INTR_OFF
+                          && fault < base + PGRAPH_INTR_OFF + 4;
+        s_pg_intr_before = PG_REG(PGRAPH_INTR_OFF);
+        s_pg_stepping = 1;
+        ep->ContextRecord->EFlags |= 0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void pgraph_trap_init(void)
+{
+    const char *e = getenv("RECOMP_PGRAPH_TRAP");
+    DWORD old;
+    LONG on = 0;
+
+    if (e && *e == '1' && g_nv2a_memory) {
+        g_pgraph_page = (char *)g_nv2a_memory + PGRAPH_PAGE;
+        InitializeCriticalSection(&g_pgraph_cs);
+        g_pgraph_acked = CreateEventW(NULL, FALSE, FALSE, NULL);
+        /* First, before the title's crash reporter, as for AC'97. */
+        if (g_pgraph_acked && AddVectoredExceptionHandler(1, pgraph_write_veh)
+                && VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old))
+            on = 1;
+        fprintf(stderr, "  [GPU] software-method traps %s\n",
+                on ? "on (PGRAPH_INTR write-1-to-clear)" : "could not be armed");
+        fflush(stderr);
+    }
+    InterlockedExchange(&g_pgraph_trap_on, on);
+}
+
+int xbox_Nv2aPgraphTrapOn(void)
+{
+    if (g_pgraph_trap_on < 0)
+        pgraph_trap_init();
+    return g_pgraph_trap_on > 0;
+}
+
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    static int said;
+    uint32_t en, bit;
+    DWORD old;
+
+    if (!xbox_Nv2aPgraphTrapOn())
+        return 0;
+    en = PG_REG(PGRAPH_INTR_EN_OFF);
+    bit = (en & PGRAPH_INTR_NOTIFY) ? PGRAPH_INTR_NOTIFY
+        : (en & PGRAPH_INTR_ERROR) ? PGRAPH_INTR_ERROR : 0;
+    if (said < 3) {
+        said++;
+        fprintf(stderr, "  [GPU] trap %08X data %08X: PGRAPH_INTR_EN %08X%s\n",
+                trapped_addr, data, en, bit ? "" : ", not raised");
+        fflush(stderr);
+    }
+    if (!bit)
+        return 0;
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_TRAPPED_ADDR) = trapped_addr;
+    PG_REG(PGRAPH_TRAPPED_DATA) = data;
+    PG_REG(PGRAPH_NSOURCE_OFF) = PGRAPH_NSOURCE_NOTIFY;
+    InterlockedExchange(&g_pgraph_fifo_gate, PG_REG(PGRAPH_FIFO_OFF) & 1);
+    PG_REG(PGRAPH_INTR_OFF) |= bit;
+    ResetEvent(g_pgraph_acked);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    InterlockedOr((volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0),
+                  (LONG)PMC_INTR_PGRAPH);
+    return 1;
+}
+
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+{
+    static volatile LONG giveups;
+    uint32_t waited;
+    DWORD old;
+    static int spin = -1;
+
+    if (spin < 0) {
+        const char *e = getenv("RECOMP_TRAP_SPIN");
+        spin = !(e && !strcmp(e, "0"));
+    }
+    /* The title's handler can KickOff before it acknowledges, spinning on
+     * the PFB flush that only this thread clears: answered once per 2 ms
+     * wait, every trap cost milliseconds. So poll, and answer the flush as
+     * it appears. RECOMP_TRAP_SPIN=0: the 2 ms waits. */
+    if (spin) {
+        volatile LONG *flush = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PFB_FLUSH);
+        uint64_t start = xbox_HostNowNs(), raised = 0, now;
+
+        for (;;) {
+            if (pgraph_trap_over()
+                    || WaitForSingleObject(g_pgraph_acked, 0) == WAIT_OBJECT_0)
+                return 1;
+            if (*flush & (LONG)NV2A_ACK[0].busy_mask)
+                InterlockedAnd(flush, ~(LONG)NV2A_ACK[0].busy_mask);
+            now = xbox_HostNowNs();
+            if (now - start >= (uint64_t)timeout_ms * 1000000u)
+                break;
+            /* Asked again every 2 ms, as below. */
+            if (!raised || now - raised >= 2000000u) {
+                nv2a_ack_busy_bits(0);
+                xbox_Nv2aRaiseGpuIrq();
+                raised = now;
+            }
+            YieldProcessor();
+        }
+    }
+
+    /* Asked again every 2 ms: a raise that found the ISR masked stays
+     * latched for the DPC, which may have finished its pass just before. */
+    for (waited = spin ? timeout_ms : 0; waited < timeout_ms; waited += 2) {
+        if (pgraph_trap_over())
+            return 1;
+        /* This is the walker's thread, which answers D3D's kickoffs
+         * between commands; a title kicking off meanwhile waits on it. */
+        nv2a_ack_busy_bits(0);
+        xbox_Nv2aRaiseGpuIrq();
+        if (WaitForSingleObject(g_pgraph_acked, 2) == WAIT_OBJECT_0)
+            return 1;
+    }
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_INTR_OFF) = 0;
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    pgraph_intr_settled(0);
+    if (InterlockedIncrement(&giveups) <= 3) {
+        fprintf(stderr, "  [GPU] trap not serviced in %u ms; cleared\n",
+                timeout_ms);
+        fflush(stderr);
+    }
+    return 0;
+}
+#else
+int xbox_Nv2aPgraphTrapOn(void) { g_pgraph_trap_on = 0; return 0; }
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    (void)trapped_addr; (void)data;
+    return 0;
+}
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+#endif
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
@@ -1571,23 +1859,22 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         /* The segment scan, the default: the bytes between
                          * the previous PUT and this one. The pushbuffer is a
                          * ring, so PUT coming back below where it was is a
-                         * wrap, not a rewind; the ring's bounds are learned
-                         * from the lowest and highest PUT seen. */
-                        static uint32_t put_lo, put_hi;
+                         * wrap, not a rewind: the scan follows the JUMP the
+                         * title left at the wrap. Without one, the ring is
+                         * taken to start at the lowest PUT seen. */
+                        static uint32_t put_lo;
+                        extern int nv2a_pb_scan_wrap(uint32_t, uint32_t);
                         if (!put_lo || put < put_lo) put_lo = put;
-                        if (put > put_hi) put_hi = put;
                         if (last_put && put > last_put) {
                             nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                                  XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
-                        } else if (last_put && put < last_put) {
-                            if (put_hi > last_put)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put_hi   & 0x0FFFFFFFu));
-                            if (put > put_lo)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
+                        } else if (last_put && put < last_put
+                                   && !nv2a_pb_scan_wrap(
+                                          XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
+                                          XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu))
+                                   && put > put_lo) {
+                            nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
+                                                 XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
                         }
                     }
                     /* Periodic, because what the title submits at init is not
@@ -2881,6 +3168,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
         fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
+        /* The utility drive's cluster size lives in the init flags; the
+         * file layer reports it for the cache partitions. */
+        if (xbe_size >= 0x128)
+            xbox_file_set_init_flags(*(const DWORD *)(xbe + 0x0124));
     }
 
     /*
@@ -3909,7 +4200,9 @@ static int g_heap_alloc_count = 0;
  * in bump order, so index order is address order and coalescing is a
  * neighbour check. */
 #define XBOX_HEAP_MAX_BLOCKS 65536
-static struct { uint32_t addr; uint32_t size; uint8_t free; }
+/* `named`: MmGetPhysicalAddress was given an address inside this live block
+ * (xbox_PhysNoteRamName); cleared whenever the block is handed out or freed. */
+static struct { uint32_t addr; uint32_t size; uint8_t free; uint8_t named; }
     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
 static int g_heap_block_count = 0;
 
@@ -3946,37 +4239,54 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
     }
     g_heap_blocks[at].addr = addr;
     g_heap_blocks[at].size = size;
-    g_heap_blocks[at].free = 1;
+    g_heap_blocks[at].free = 1; g_heap_blocks[at].named = 0;
+    /* The empty slots after a reused one kept addresses from inside the block
+     * that was carved, which can be below `addr` now. Left there they break
+     * the address order heap_block_at searches by: DOAX's replayed movie ring
+     * sat at the front of such a block, lookups in its second half found the
+     * free remainder (not named), and the APU read those pages from the
+     * window instead of the RAM the title wrote. */
+    for (int j = at + 1; j < g_heap_block_count && g_heap_blocks[j].size == 0 &&
+                         g_heap_blocks[j].addr < addr; j++)
+        g_heap_blocks[j].addr = addr;
     return 1;
 }
 
-/* Take exactly `size` bytes, aligned, out of the first free block that has room
- * for them; what is left in front of and behind the piece stays free. Returns 0
- * when no free block fits. Caller holds g_heap_lock. */
+/* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
+ * front of and behind the piece stays free. Returns 0 when the block has no
+ * room for them. Caller holds g_heap_lock. */
+static uint32_t heap_carve_block(int i, uint32_t size, uint32_t alignment)
+{
+    uint32_t a, start, end, front, back;
+    if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
+        return 0;
+    a = g_heap_blocks[i].addr;
+    start = (a + alignment - 1) & ~(alignment - 1);
+    end = a + g_heap_blocks[i].size;
+    if (start + size > end || start + size < start)
+        return 0;   /* not enough room once aligned */
+    front = start - a;
+    back = end - (start + size);
+    if (front && !heap_insert_free(i, a, front))
+        return 0;   /* table full: leave this block alone */
+    if (front)
+        i++;        /* the taken piece moved up one slot */
+    g_heap_blocks[i].addr = start;
+    g_heap_blocks[i].size = size;
+    g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
+    if (back && !heap_insert_free(i + 1, start + size, back))
+        g_heap_blocks[i].size += back;   /* table full: keep it attached */
+    memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
+    return start;
+}
+
+/* The same, out of the first free block that has room. */
 static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 {
     for (int i = 0; i < g_heap_block_count; i++) {
-        uint32_t a, start, end, front, back;
-        if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
-            continue;
-        a = g_heap_blocks[i].addr;
-        start = (a + alignment - 1) & ~(alignment - 1);
-        end = a + g_heap_blocks[i].size;
-        if (start + size > end || start + size < start)
-            continue;   /* not enough room once aligned */
-        front = start - a;
-        back = end - (start + size);
-        if (front && !heap_insert_free(i, a, front))
-            continue;   /* table full: leave this block alone */
-        if (front)
-            i++;        /* the taken piece moved up one slot */
-        g_heap_blocks[i].addr = start;
-        g_heap_blocks[i].size = size;
-        g_heap_blocks[i].free = 0;
-        if (back && !heap_insert_free(i + 1, start + size, back))
-            g_heap_blocks[i].size += back;   /* table full: keep it attached */
-        memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
-        return start;
+        uint32_t r = heap_carve_block(i, size, alignment);
+        if (r)
+            return r;
     }
     return 0;
 }
@@ -3992,11 +4302,21 @@ static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
-#define XBOX_MAX_THREAD_STACKS  8
+/* Live workers at once. The console has no such limit, only memory; this one
+ * catches runaway thread creation, and a title past it stops with a message
+ * (kernel_bridge.c). Eight was too few for an engine with a pool of I/O and
+ * streaming workers (ten alive at boot). */
+#define XBOX_MAX_THREAD_STACKS  32
 
 static int g_thread_stacks_used = 0;
 /* Base of each live worker stack, 0 when free; for xbox_IsThreadStackVA. */
 static volatile uint32_t g_thread_stack_bases[XBOX_MAX_THREAD_STACKS];
+
+void xbox_ThreadStackCounts(int *live, int *cap)
+{
+    *live = g_thread_stacks_used;
+    *cap = XBOX_MAX_THREAD_STACKS;
+}
 
 /* A TIB and TLS block for a newly spawned guest thread.
  *
@@ -4033,7 +4353,7 @@ uint32_t xbox_AllocThreadTib(void)
     thread_data = block + total;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
-     * in are inherited, then the two that must not be. */
+     * in are inherited, then the three that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
@@ -4041,6 +4361,10 @@ uint32_t xbox_AllocThreadTib(void)
     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
     *(uint32_t *)TIB_VA(block)      = thread_data;   /* slot 0           */
     *(uint32_t *)TIB_VA(tib + 0x04) = block + total; /* fs:[4], see above*/
+    /* KPCR.Irql is this thread's level, not the main thread's at the copy:
+     * it is only rewritten when the level changes, so a thread that never
+     * raises kept a raised level and CRT checks at fs:[0x24] bug-checked. */
+    *(uint8_t  *)TIB_VA(tib + 0x24) = (uint8_t)xbox_IrqlCurrent();
 
     return tib;
     #undef TIB_VA
@@ -4351,9 +4675,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     }
     contig_unlock();
 
-    if (result)
+    /* Freed pages keep any protection the title gave them (MmSetAddressProtect):
+     * make them writable before zeroing. Callers then apply what they asked for. */
+    if (result) {
+        DWORD old;
+        VirtualProtect((void *)((uintptr_t)result + g_memory_offset),
+                       (size_t)n * CONTIG_PAGE, PAGE_READWRITE, &old);
         memset((void *)((uintptr_t)result + g_memory_offset), 0,
                (size_t)n * CONTIG_PAGE);
+    }
     return result;
 }
 
@@ -4520,20 +4850,128 @@ static int image_names_off(void)
     return off;
 }
 
+/* The heap block holding `va`, live or free, or -1 when none does. Index
+ * order is address order (empty slots keep the address they had), so the
+ * search finds the last slot starting at or below `va` and steps back over
+ * empty ones. Caller holds g_heap_lock (shared is enough). */
+static int heap_block_at(uint32_t va)
+{
+    int lo = 0, hi = g_heap_block_count - 1, at = -1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_heap_blocks[mid].addr <= va) {
+            at = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for (; at >= 0; at--) {
+        if (!g_heap_blocks[at].size)
+            continue;
+        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+    }
+    return -1;
+}
+
 void xbox_PhysNoteRamName(uint32_t va)
 {
-    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE)
+    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        int i;
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
+        /* The block too: a page can hold the end of a window buffer and the
+         * start of a heap block the title named, and only the block says
+         * which bytes the name covers (xbox_PhysRamNamedAt). A byte store
+         * under the shared lock: nothing moves the table meanwhile. */
+        AcquireSRWLockShared(&g_heap_lock);
+        i = heap_block_at(va);
+        if (i >= 0 && !g_heap_blocks[i].free)
+            g_heap_blocks[i].named = 1;
+        ReleaseSRWLockShared(&g_heap_lock);
+    }
     /* The image too. XDK DirectSound plays four silent voices off a 64-byte
      * zero buffer in its own DSOUND section (Nightfire: 0x0011C7AA) and puts
      * MmGetPhysicalAddress's answer in their SGE list. That page number was
      * also a window page -- D3D's pushbuffer block -- and the APU read the
      * window: graphics data as PCM, a loud tone locked to the 32-sample frame
      * (1500 Hz and its harmonics). Image pages are never freed, so nothing
-     * clears these. */
+     * clears these; no heap block holds them, so xbox_PhysRamNamedAt goes by
+     * the page. */
     else if (va >= g_xbox_image_lo && va < g_xbox_image_hi && va < XBOX_CONTIG_SIZE
              && !image_names_off())
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
+}
+
+/* Whether physical byte `pa` is RAM the title named, at byte precision.
+ *
+ * The page map says a heap page was named; a page is 4 KB and is shared.
+ * Def Jam: Fight for NY's six-channel mix buffer is a window allocation
+ * whose last 344 bytes share their physical page with a heap block that
+ * starts after them and that the title named (MmGetPhysicalAddress), so the
+ * page map sent those bytes to RAM: the last 28 frames of every lap of the
+ * buffer played whatever RAM held there, a click 20 times a second in the
+ * opening scene. Here a named page only counts for the bytes inside a live
+ * block that was named. Bytes the heap table does not place in a block keep
+ * the page's answer, as before. */
+int xbox_PhysRamNamedAt(uint32_t pa)
+{
+    int i, named;
+    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    i = heap_block_at(pa);
+    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
+    ReleaseSRWLockShared(&g_heap_lock);
+    return named;
+}
+
+/* A heap page's physical number in the first RAM mirror.
+ *
+ * The record above cannot settle one case: a live heap block the title named
+ * and a live window buffer on the same physical numbers. Whichever copy the
+ * APU picks, one of the two plays the other's bytes. In Def Jam: Fight for NY
+ * the music stream is a window buffer; a string table 21 KB larger (a
+ * translation) moved a named heap page over its numbers, and the stream read
+ * RAM for those pages: about 1,300 one-slice gaps a minute in the opening
+ * scene, heard as crackling.
+ *
+ * So the heap is not given those numbers at all. A heap page below 64 MB is
+ * named va + the RAM size, which is where the first mirror shows the same
+ * bytes; the console's memory controller wraps such an address back onto the
+ * page too. The window keeps every number below 64 MB to itself, and each
+ * device reads the right copy without a guess: the APU and the OHCI wrap the
+ * alias (mcpx_apu_phys, bus_resolve), and the NV2A executor, finding it above
+ * the window's high-water mark, reads it as a guest address in the mirror. The
+ * OHCI cannot read it there: its bounds check admits RAM only below the mapped
+ * size, so without the wrap XAPI's pad report buffer (a heap block) got no
+ * reports and Splinter Cell's pad was dead from the first menu. With no
+ * first mirror (a map too large for one) or RECOMP_PHYS_RAM_ALIAS=0 the name
+ * is the identity and the record above decides, as before. */
+uint32_t xbox_PhysRamAlias(void)
+{
+    static int alias = -1;
+    if (alias < 0) {
+        const char *e = getenv("RECOMP_PHYS_RAM_ALIAS");
+        alias = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        if (alias)
+            fprintf(stderr, "  Physical names: heap pages below 64 MB alias"
+                            " into the first RAM mirror\n");
+    }
+    return alias && g_mirror_views[0] && g_memory_size >= XBOX_CONTIG_SIZE &&
+           g_memory_size <= 2u * XBOX_CONTIG_SIZE ? (uint32_t)g_memory_size : 0;
+}
+
+uint32_t xbox_PhysRamName(uint32_t va)
+{
+    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        uint32_t alias = xbox_PhysRamAlias();
+        if (alias)
+            return va + alias;
+        xbox_PhysNoteRamName(va);
+    } else if (va >= g_xbox_image_lo && va < g_xbox_image_hi) {
+        xbox_PhysNoteRamName(va);   /* the image's own pages, see there */
+    }
+    return va;
 }
 
 /* Heap block m is free (and merged with any free neighbours): its pages name
@@ -4628,7 +5066,25 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
             if (g_heap_blocks[i].addr & (alignment - 1)) {
                 continue;   /* wrong alignment for this request */
             }
-            g_heap_blocks[i].free = 0;
+            /* A freed block far bigger than the request is split, not handed
+             * out whole. Kung Fu Chaos frees a level's 6.8 MB buffers when it
+             * leaves a match load with B; the next small requests each took one
+             * of them whole (15 MB of slack in reused blocks), and reloading
+             * the menu then found no room for its own 6.8 MB buffer: malloc
+             * returned 0, the asset stayed empty and the game crashed. Small
+             * slack keeps the old behaviour, so most reuse is unchanged.
+             * RECOMP_HEAP_SPLIT=0 hands blocks out whole again. */
+            static int split = -1;
+            if (split < 0) {
+                const char *e = getenv("RECOMP_HEAP_SPLIT");
+                split = !(e && e[0] == '0');
+            }
+            if (split && g_heap_blocks[i].size - size >= 0x10000u) {
+                result = heap_carve_block(i, (size + 15) & ~15u, alignment);
+                if (result)
+                    return result;
+            }
+            g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
             result = g_heap_blocks[i].addr;
             memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
             return result;
@@ -4682,7 +5138,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
     if (g_heap_block_count < XBOX_HEAP_MAX_BLOCKS) {
         g_heap_blocks[g_heap_block_count].addr = result;
         g_heap_blocks[g_heap_block_count].size = size;
-        g_heap_blocks[g_heap_block_count].free = 0;
+        g_heap_blocks[g_heap_block_count].free = 0; g_heap_blocks[g_heap_block_count].named = 0;
         g_heap_block_count++;
     }
 
@@ -4752,7 +5208,7 @@ void xbox_HeapFree(uint32_t xbox_va)
         if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
             continue;
         }
-        g_heap_blocks[i].free = 1;
+        g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
                     frees, matched, g_heap_block_count);
@@ -4764,7 +5220,10 @@ void xbox_HeapFree(uint32_t xbox_va)
          * test. Keeps large contiguous requests satisfiable after a lot of
          * small churn. Under RECOMP_HEAP_RECLAIM the neighbour search steps
          * over the empty slots (size 0) earlier merges leave behind; without
-         * that, one merge stops every later one dead. */
+         * that, one merge stops every later one dead.
+         *
+         * An emptied slot keeps its address: heap_block_at binary-searches
+         * the table by address. */
         {
             int n = i + 1, p = i - 1, m = i;
             if (xbox_HeapReclaimEnabled()) {
@@ -4775,13 +5234,11 @@ void xbox_HeapFree(uint32_t xbox_va)
                 g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                 g_heap_blocks[i].size += g_heap_blocks[n].size;
                 g_heap_blocks[n].size = 0;
-                g_heap_blocks[n].addr = 0;
             }
             if (p >= 0 && g_heap_blocks[p].free &&
                 g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                 g_heap_blocks[p].size += g_heap_blocks[i].size;
                 g_heap_blocks[i].size = 0;
-                g_heap_blocks[i].addr = 0;
                 m = p;
             }
             /* After the merge, so a page this block shared with a neighbour

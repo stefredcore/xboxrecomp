@@ -58,6 +58,22 @@ class Function:
         }
 
 
+class _Proven:
+    """Known functions, alias entries and the entries one probe proves, for
+    `in` only: a copy of every known start per probe cost more than the
+    probe."""
+
+    def __init__(self, *known):
+        self._known = known
+        self._added = set()
+
+    def add(self, addr):
+        self._added.add(addr)
+
+    def __contains__(self, addr):
+        return addr in self._added or any(addr in k for k in self._known)
+
+
 class FunctionDetector:
     """
     Multi-pass function boundary detector.
@@ -79,6 +95,8 @@ class FunctionDetector:
 
         # Candidate function starts: address -> (confidence, method)
         self._candidates: Dict[int, Tuple[float, str]] = {}
+        # Never function starts ("not_function" seed entries).
+        self.not_functions: Set[int] = set()
 
         # Final function list
         self.functions: Dict[int, Function] = {}
@@ -444,19 +462,48 @@ class FunctionDetector:
         than made, so eax kept a stale value that the caller then used as a
         string pointer.
         """
-        bounds = sorted((f.start, f.end) for f in self.functions.values())
-        starts = [b[0] for b in bounds]
+        # Past nop padding first, then straight after a ret, with the bodies
+        # rebuilt in between. _pass_cc_boundaries knows only int3, and Panzer
+        # Dragoon Orta pads with nop, so its vtable-only COM forwarders sat in
+        # gaps unfound. Found in one sweep with the ret case, a forwarder's own
+        # `mov eax, 0x80070057; ret 0xc` error return still looked like a gap
+        # and was split off as a constant stub, orphaning the branch past it:
+        # that became an unresolved stub, and the forwarder's caller lost 12
+        # bytes of stack.
+        added = self._gap_prologue_sweep(past_padding_only=True)
+        if added:
+            self.functions.clear()
+            self._build_functions(sections)
+        if self._gap_prologue_sweep(past_padding_only=False):
+            added = True
+        if added:
+            print("  functions recovered that follow a ret with no padding")
+        return added
+
+    def _gap_prologue_sweep(self, past_padding_only: bool) -> bool:
+        bodies = sorted((f.start, f.end) for f in self.functions.values())
+        starts = [b[0] for b in bodies]
+        covered = self._merged_ranges(bodies + self._gap_alias_bodies(bodies))
+        covered_starts = [r[0] for r in covered]
 
         def in_a_gap(addr: int) -> bool:
-            i = bisect.bisect_right(starts, addr) - 1
-            return not (i >= 0 and addr < bounds[i][1])
+            i = bisect.bisect_right(covered_starts, addr) - 1
+            return not (i >= 0 and addr < covered[i][1])
 
         added = False
         for insn in list(self.engine.instructions.values()):
             if not insn.is_ret:
                 continue
             nxt = insn.end_address
-            if nxt in self._candidates or nxt in self.functions:
+            # A start past padding is aligned.
+            past_padding = False
+            if past_padding_only:
+                padded = self._skip_padding(nxt)
+                if padded == nxt or padded % 16:
+                    continue
+                nxt, past_padding = padded, True
+            if (nxt in self._candidates or nxt in self.functions
+                    or nxt in self._alias_entries):
                 continue
             section = self.image.get_section_at_va(nxt)
             if section is None or not section.executable:
@@ -480,15 +527,66 @@ class FunctionDetector:
             # return path, and splitting one of those would cut a function in
             # half -- but those are covered, so they are not in a gap.
             if not (self.engine.probes_as_prologue(nxt)
-                    or self.engine.probes_as_constant_stub(nxt)):
+                    or self.engine.probes_as_constant_stub(nxt)
+                    or (past_padding and self._closed_body_in_gap(nxt, starts))):
                 continue
             self._add_candidate(nxt, config.CONFIDENCE_CC_BOUNDARY,
                                 "gap_prologue")
             added = True
-
-        if added:
-            print("  functions recovered that follow a ret with no padding")
         return added
+
+    def _gap_alias_bodies(self, bodies) -> List[Tuple[int, int]]:
+        """The code each alias in a gap owns, measured as its own body.
+
+        A method reached only through a table is an alias here, not a
+        function, so its bytes look like a gap. Swept as a start, a title's
+        vtable method that opens with `sub esp` after a ret and padding was
+        then cut at a weak immediate-reference start on one of its own
+        switch arms: three of its four arms fell outside the body, the
+        dispatch became an indirect tail jump that missed at run time, and
+        the method returned with its frame still on the stack. Out-of-line
+        tails that only an alias reaches by a jcc were split off the same
+        way, so each jcc became a call.
+
+        An alias's measured body counts as covered. It is measured to its
+        own ret, not to the next start, so a real function past the alias's
+        padding is still found. A gap alias that tail jumps forward within
+        its gap covers the target too: the sweep leaves that target to be
+        lifted inline through the alias, as before the sweep existed, and
+        any call, table word or immediate naming it still makes it a start.
+        """
+        body_starts = [b[0] for b in bodies]
+        out = []
+        for addr, end in self._alias_entries.items():
+            if addr in self.functions:
+                continue
+            i = bisect.bisect_right(body_starts, addr) - 1
+            if i >= 0 and addr < bodies[i][1]:
+                continue                    # inside a body: already covered
+            j = bisect.bisect_right(body_starts, addr)
+            if j < len(body_starts):
+                end = min(end, body_starts[j])
+            out.append((addr, self._find_function_end(addr, end, end)))
+        return out
+
+    @staticmethod
+    def _merged_ranges(ranges) -> List[Tuple[int, int]]:
+        merged: List[Tuple[int, int]] = []
+        for lo, hi in sorted(ranges):
+            if merged and lo < merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def _closed_body_in_gap(self, addr: int, starts) -> bool:
+        """ret, padding, then a closed CFG: the evidence _pass_cc_boundaries
+        takes after int3. A forwarder ending `jmp [ecx+0x18]` has no prologue."""
+        i = bisect.bisect_right(starts, addr)
+        section = self.image.get_section_at_va(addr)
+        upper = starts[i] if i < len(starts) else (section.virtual_addr + section.virtual_size)
+        return self.engine.probes_as_callback_body(
+            addr, upper, tail_targets=self._candidates, allow_indirect_tails=True)
 
     def _pass_seed_aliases(self) -> None:
         """
@@ -529,6 +627,8 @@ class FunctionDetector:
 
     def _add_candidate(self, addr: int, confidence: float, method: str) -> None:
         """Add a function start candidate, keeping highest confidence."""
+        if addr in self.not_functions:
+            return
         existing = self._candidates.get(addr)
         if existing is None or confidence > existing[0]:
             self._candidates[addr] = (confidence, method)
@@ -770,9 +870,81 @@ class FunctionDetector:
             print(f"  {found} function address(es) installed into"
                   f" indirect-call slots")
 
+    def _is_byte_table(self, addr: int) -> bool:
+        """Is the word at `addr` a byte index table, not code?
+
+        MSVC's two-level switch maps a sparse case value to a dense arm
+        number through a byte table, `movzx eax, byte ptr [eax + table]`,
+        parked right after the dword table. Its bytes are small arm numbers,
+        and they decode: `00 02 02 00` is `add [edx], al ; add al, [edx] ;
+        ...`, a run of adds that can wander into a proven exit. Two signs
+        say data. A movzx names the address as a byte table, which the
+        sweep recorded. And the first byte is below 0x0F: `add`, `or` and
+        the segment pushes, which no function starts with (the rule
+        _pass_jump_table_followers uses).
+
+        The word that names such a table is the movzx's own displacement,
+        scanned as a table word while the function holding it is still an
+        unclaimed gap. Jet Set Radio Future had eleven of these accepted as
+        entries once indirect tails could close a body, and v0.15.0 itself
+        accepts eight.
+        """
+        if addr in self.engine.byte_tables:
+            return True
+        first = self.image.read_bytes_at_va(addr, 1)
+        return bool(first) and first[0] < 0x0F
+
+    def _probes_as_escaping_body(self, target, starts, bounds, sections,
+                                 tails, depth: int = 8) -> bool:
+        """A table word's body that closes only through code outside its gap.
+
+        A virtual method compiled as `test eax, eax; je done; ...; jmp [eax+N]`
+        (a guarded vcall tail) or `mov eax, [ecx+N]; jmp [eax*4+table]` (a
+        dispatcher whose arms are other methods) never reaches a ret inside
+        its own gap, and a method whose error path is a direct `jmp` to a
+        helper nobody has found yet leaves the gap by a branch. Jet Set Radio
+        Future's vtables name 103 such methods, every one 16-byte aligned
+        behind padding; three of them stopped its attract demo. They are
+        proven as a closed CFG whose exits are indirect tails through memory,
+        proven entries, or direct destinations that are themselves proven
+        the same way, in their own gaps, to a bounded depth. A destination
+        inside a known body is not this shape and refuses.
+        """
+        proven = set()
+        pending = [target]
+        while pending:
+            entry = pending.pop()
+            if entry in proven or entry in tails:
+                continue
+            if depth <= 0:
+                return False
+            depth -= 1
+            section = next((sec for sec in sections if sec.virtual_addr <= entry
+                            < sec.virtual_addr + sec.virtual_size), None)
+            if section is None or entry not in self.engine.instructions:
+                return False
+            if self._is_byte_table(entry):
+                return False
+            j = bisect.bisect_right(starts, entry) - 1
+            if j >= 0 and bounds[j][0] < entry < bounds[j][1]:
+                return False        # inside a body: not this shape
+            upper = section.virtual_addr + section.virtual_size
+            i = bisect.bisect_right(starts, entry)
+            if i < len(starts):
+                upper = min(upper, starts[i])
+            lower = bounds[j][1] if j >= 0 else section.virtual_addr
+            escapes = set()
+            if not self.engine.probes_as_callback_body(
+                    entry, upper, lower, tail_targets=tails | proven,
+                    allow_indirect_tails="mem", escapes=escapes):
+                return False
+            proven.add(entry)
+            pending.extend(escapes - proven)
+        return target in proven
+
     def _probes_as_tail_body(self, target, starts, sections, *, entry_frame=False) -> bool:
         """Prove a callback's direct tail dependencies in their bounded gaps."""
-        proven = set(self.functions) | self._alias_entries.keys()
+        proven = _Proven(self.functions, self._alias_entries)
         pending = [target]
         visiting = set()
         while pending:
@@ -1169,6 +1341,8 @@ class FunctionDetector:
                 first = self.engine.instructions[target]
                 if first.mnemonic.lower() in ("int3", "nop"):
                     continue
+                if self._is_byte_table(target):
+                    continue
                 i = bisect.bisect_right(starts, target)
                 sec = self.image.get_section_at_va(target)
                 end = section_end.get(
@@ -1178,7 +1352,9 @@ class FunctionDetector:
                 lower = bounds[j][1] if j >= 0 else sec.virtual_addr
                 if not (self.engine.probes_as_callback_body(
                             target, end, lower, tail_targets=tails)
-                        or self.engine.probes_as_vcall_thunk(target)):
+                        or self.engine.probes_as_vcall_thunk(target)
+                        or self._probes_as_escaping_body(
+                            target, starts, bounds, sections, tails)):
                     if not self._probes_as_tail_body(target, starts, sections):
                         continue
             if end <= target:

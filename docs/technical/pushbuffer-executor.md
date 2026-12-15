@@ -1,5 +1,7 @@
 # Pushbuffer Executor
 
+> Part of the [Documentation Index](../INDEX.md)
+
 A title that statically links the XDK's Direct3D never calls the toolkit's
 D3D8 layer. It writes NV2A methods into a pushbuffer and kicks the GPU, and the
 only way to see its frames is to execute that pushbuffer. `RECOMP_PB_SCAN`
@@ -112,15 +114,23 @@ uploaded and a fixed-function mode, `ffp_vertex()` transforms attribute 0,
 divides by w and adds the offset, and hands the result on in the shape a vertex
 program produces. So a fixed-function batch shares everything after the
 transform with a program batch: near-plane clipping, the four texture stages,
-the combiners and the depth buffer. The 16 floats apply as
+the combiners and the depth buffer. The divide is done as D3D's programs end,
+the interpreter's `RCC` of w and then a multiply-add with the offset, so a
+program pass over a fixed-function pass's vertices gets the same depths
+(a title may draw its lights so, with a depth test of `EQUAL`). The 16 floats apply as
 `clip[i] = Σ M[4i+j] · pos[j]` (translation in `M[3]`, `M[7]`, `M[11]`),
 **not** as a row vector times the matrix; the other order puts every vertex
 near `(0, 0)`. `RECOMP_FFP_TRACE` prints the matrix and a few raw and
 transformed vertices, which is how the order was found.
 
-Texture coordinates are taken from the attribute streams as they are, with no
-texture-coordinate generation or texture matrix; there is no fog coordinate,
-specular, or point sprite.
+Texture coordinates are taken from the attribute streams, through the stage's
+texture matrix where `SET_TEXTURE_MATRIX_ENABLE` says so (laid out as the
+composite matrix). Before that, `SET_TEXGEN_S`, `T` and `R` may replace one by the
+eye-space normal, the view direction reflected about it, or a sphere map's
+coordinate, as OpenGL defines them, always from a local viewer; the normal goes
+through the inverse model-view matrix. There are no linear modes of it, no fog
+coordinate, specular, or point sprite. Reflection is checked against Splinter
+Cell's windows by eye, the other two by the test alone.
 
 ### Lighting
 
@@ -160,6 +170,24 @@ a game project sets it for a mesh it has seen need it, so it cannot change how
 another title is lit. Check against xemu or hardware if a surface ever looks
 lit from the wrong side.
 
+## Shadow Maps
+
+A title draws a light's shadow map into a depth buffer with no colour surface,
+then samples that buffer as a depth texture (`D24S8`, `D16`, swizzled or
+linear) in a projective stage, comparing the coordinate's r/q with the depth
+there as `SET_SHADOW_COMPARE_FUNC` says. The CPU rasteriser keeps its depth
+buffers on the host, so a depth texture at a depth buffer's address is read
+from that buffer; any other is read from guest memory. A stage with a linear
+magnification filter weights the four texels' results as a bilinear tap. The
+result is 0 or 1 for each texel, in all four channels. Before this the stage
+had no format to read and sampled white, so every light lit everything.
+A title may also copy its map, reading the depth buffer as a linear 32-bit
+colour texture (`LIN_A8R8G8B8`, `LIN_X8R8G8B8`) and sampling the copy as a
+depth texture later. Read so, a host `D24S8` buffer gives the hardware's word,
+depth in the top 24 bits and 0 for the stencil, which is not kept. Float depths (`F24S8`, `F16`) are not read, and the host buffer holds z, so a
+map drawn into a w-buffer (`SET_CONTROL0`'s `Z_PERSPECTIVE_ENABLE`) holds
+other numbers than the hardware's. `tests/nv2a_shadow_map` checks it.
+
 ## Anti-Aliased Surfaces
 
 With multisampling on, the surface is 2× (or 2×2) the logical size, and
@@ -183,6 +211,15 @@ batches were cut short. Indices are 32-bit now, batches may hold 65536, and
 contiguous window); a read outside it returns no vertex and the batch is dropped.
 `SET_VERTEX_DATA_ARRAY_FORMAT` size 7
 (`3W`) reads as three components.
+
+## Interpolation
+
+The CPU rasteriser interpolates texture coordinates, colours (diffuse and
+specular) and the fog factor in perspective, weighted by 1/w, as a GPU does.
+Colours and fog used to be linear on the screen. That is close for small
+triangles, but a triangle with clipped near corners far off the surface took
+its colour from the far corner alone: light beams coloured at the window and
+black at their far end came out black. `tests/nv2a_persp_color` checks it.
 
 ## Render Back Ends
 
@@ -233,7 +270,10 @@ when it matters rather than adding callbacks.
 | `RECOMP_PB_WALK=dma` | walk the pushbuffer like the DMA engine (JUMPs, wraps, GET per command, the `0x0310` latch) instead of scanning each submitted segment; see [The DMA Walk Is Opt-In](#the-dma-walk-is-opt-in) |
 | `RECOMP_PB_EXEC_VERBOSE` | per-batch trace |
 | `RECOMP_FFP_TRACE` | composite matrix and sample vertices of the first fixed-function batches |
+| `RECOMP_TEX_BILINEAR` | the CPU rasteriser blends the four nearest texels of every textured pixel instead of taking the nearest one, whatever `SET_TEXTURE_FILTER` asked for. All three sampling paths: pixel-position batches, the perspective path and the register-combiner stages. Off by default: nearest texel. No mip levels, so a minified texture is not blurred by level. A GPU back end has its own filtering and is not affected |
+| `RECOMP_TEX_ANISO` | `8` or `16`: anisotropic filtering on the CPU rasteriser, implies `RECOMP_TEX_BILINEAR`. Up to that many bilinear taps along the longer of a pixel's two texel gradients, so a floor or wall seen at a slant averages along its stretched axis instead of aliasing. Any other value leaves it off. Gradients are exact per triangle for pixel-position batches and taken one pixel over on the perspective path, which costs two more texture-coordinate evaluations per pixel, so it is slower. No mip levels. Off by default |
 | `RECOMP_FFP_FLIP_NORMALS` | light the side of a fixed-function mesh that faces the viewer, even when the title left two-sided lighting off. Not hardware behaviour: a compatibility option for a game project to turn on, off by default |
+| `RECOMP_STRIP_ALT_WINDING` | emit every odd triangle of a triangle strip with its first two vertices swapped, so all of a strip's triangles wind the same way, as a strip does on hardware. Off by default: the executor emits `(i, i+1, i+2)` for every `i`. A back end that culls, or lights two-sided, from the winding drops or back-lights every second strip triangle without it |
 
 ## The DMA Walk Is Opt-In
 

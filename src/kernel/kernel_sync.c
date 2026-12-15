@@ -17,6 +17,7 @@
 #include "kernel.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* ============================================================================
  * Helper: Convert NT 100ns interval to Win32 milliseconds
@@ -250,31 +251,43 @@ static const char* xbox_wait_result_name(DWORD result, ULONG count, LONG *winner
     }
 }
 
+/*
+ * RECOMP_WAIT_LOG=1: a debug aid, off by default. Logs each single-object wait
+ * that timed out or lasted at least 500 ms, with the thread, handle, timeout and
+ * result. It changes no wait's behaviour; it only adds a stderr line after the
+ * wait. Use it to see what a title is blocked on.
+ */
+static int wait_log_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_WAIT_LOG");
+        on = e && strcmp(e, "0") != 0;
+    }
+    return on;
+}
+
+static void wait_log(const char *who, HANDLE h, DWORD ms, DWORD result,
+                     ULONGLONG t0)
+{
+    ULONGLONG waited = GetTickCount64() - t0;
+    if (result != WAIT_TIMEOUT && waited < 500)
+        return;
+    fprintf(stderr, "  [WAIT] %s tid=%lu handle=%p timeout=%lu ms result=%lu waited=%llu ms\n",
+            who, (unsigned long)GetCurrentThreadId(), (void *)h,
+            (unsigned long)ms, (unsigned long)result, (unsigned long long)waited);
+}
+
 NTSTATUS __stdcall xbox_NtWaitForSingleObject(
     HANDLE Handle,
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout)
 {
-    static int trace_wait = -1;
-    static unsigned trace_count;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     DWORD result = WaitForSingleObjectEx(Handle, ms, Alertable);
-    if (trace_wait < 0)
-        trace_wait = getenv("RECOMP_TRACE_WAIT_RESULTS") != NULL;
-    if (trace_wait && trace_count++ < 256) {
-        LONG winner;
-        const char *kind = xbox_wait_result_name(result, 1, &winner);
-        fprintf(stderr,
-                "[WAITTRACE] tid=%lu api=NtWaitForSingleObject handle=%p result=%s(0x%08lX)"
-                " winner=%ld timeout_ms=%lu timeout_100ns=%lld path=%s\n",
-                GetCurrentThreadId(), Handle, kind, (unsigned long)result,
-                (long)winner, (unsigned long)ms,
-                (long long)(Timeout ? Timeout->QuadPart : 0),
-                (result == WAIT_TIMEOUT) ? "timeout" :
-                (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + 1) ? "signaled" :
-                (result == WAIT_FAILED) ? "failed" : "other");
-        fflush(stderr);
-    }
+    if (wait_log_on())
+        wait_log("NtWaitForSingleObject", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -284,8 +297,6 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout)
 {
-    static int trace_wait = -1;
-    static unsigned trace_count;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     DWORD result;
 
@@ -296,23 +307,10 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
      */
     (void)WaitMode;
 
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     result = WaitForSingleObjectEx(Handle, ms, Alertable);
-    if (trace_wait < 0)
-        trace_wait = getenv("RECOMP_TRACE_WAIT_RESULTS") != NULL;
-    if (trace_wait && trace_count++ < 256) {
-        LONG winner;
-        const char *kind = xbox_wait_result_name(result, 1, &winner);
-        fprintf(stderr,
-                "[WAITTRACE] tid=%lu api=NtWaitForSingleObjectEx handle=%p result=%s(0x%08lX)"
-                " winner=%ld timeout_ms=%lu timeout_100ns=%lld path=%s\n",
-                GetCurrentThreadId(), Handle, kind, (unsigned long)result,
-                (long)winner, (unsigned long)ms,
-                (long long)(Timeout ? Timeout->QuadPart : 0),
-                (result == WAIT_TIMEOUT) ? "timeout" :
-                (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + 1) ? "signaled" :
-                (result == WAIT_FAILED) ? "failed" : "other");
-        fflush(stderr);
-    }
+    if (wait_log_on())
+        wait_log("NtWaitForSingleObjectEx", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -364,44 +362,21 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout)
 {
-    static int trace_enabled = -1;
-    static unsigned trace_failures;
-    static int trace_wait = -1;
-    static unsigned trace_wait_count;
     (void)WaitReason;
     (void)WaitMode;
 
+    /* Object is the host handle the bridge resolved for the dispatcher object
+     * (ke_guest_event / ke_shadow / a handle token), not the guest KEVENT
+     * address. An unresolved object arrives as a value the shim does not know,
+     * and the wait fails with STATUS_UNSUCCESSFUL -- which is what a title sees
+     * on Win32 for a handle that is not one, and what BlockOnTime-style loops
+     * are written against. It must not be dereferenced to find that out. */
     HANDLE hObject = (HANDLE)Object;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     DWORD result = WaitForSingleObjectEx(hObject, ms, Alertable);
-    DWORD win_error = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
-    if (trace_enabled < 0)
-        trace_enabled = getenv("RECOMP_TRACE_KEWAIT") != NULL;
-    if (trace_enabled && result == WAIT_FAILED && trace_failures++ < 32) {
-        fprintf(stderr, "[KEWAIT-FAIL] object=%p reason=%u mode=%u alertable=%u"
-                " timeout_ms=%lu timeout_100ns=%lld winerr=%lu\n",
-                hObject, WaitReason, (unsigned)WaitMode, (unsigned)Alertable,
-                (unsigned long)ms,
-                (long long)(Timeout ? Timeout->QuadPart : 0),
-                (unsigned long)win_error);
-        fflush(stderr);
-    }
-    if (trace_wait < 0)
-        trace_wait = getenv("RECOMP_TRACE_WAIT_RESULTS") != NULL;
-    if (trace_wait && trace_wait_count++ < 256) {
-        LONG winner;
-        const char *kind = xbox_wait_result_name(result, 1, &winner);
-        fprintf(stderr,
-                "[WAITTRACE] tid=%lu api=KeWaitForSingleObject object=%p result=%s(0x%08lX)"
-                " winner=%ld timeout_ms=%lu timeout_100ns=%lld path=%s\n",
-                GetCurrentThreadId(), hObject, kind, (unsigned long)result,
-                (long)winner, (unsigned long)ms,
-                (long long)(Timeout ? Timeout->QuadPart : 0),
-                (result == WAIT_TIMEOUT) ? "timeout" :
-                (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + 1) ? "signaled" :
-                (result == WAIT_FAILED) ? "failed" : "other");
-        fflush(stderr);
-    }
+    if (wait_log_on())
+        wait_log("KeWaitForSingleObject", hObject, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 

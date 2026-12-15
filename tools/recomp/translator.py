@@ -12,6 +12,7 @@ Produces compilable C code using recomp_types.h macros.
 """
 
 import bisect
+import collections
 import json
 import glob
 import os
@@ -24,9 +25,11 @@ import sys
 from .config import va_to_file_offset, is_code_address
 from . import config as _config
 from .disasm import Disassembler
+from .function_split import split_function
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
-                     detect_setjmp_helpers, _func_ident, _operand_width)
+                     detect_setjmp_helpers, _func_ident, _operand_width,
+                     publish_flags)
 
 
 # Float compares snapshot at the compare as well, and their conditions read
@@ -37,6 +40,9 @@ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
 # same state whatever the operands were.
 _SSE_COMPARES = frozenset({"comiss", "ucomiss", "comisd", "ucomisd"})
 _FPU_COMPARES = frozenset({"fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"})
+# String compares set every flag; behind a rep prefix (another mnemonic) a
+# zero count sets none.
+_STRING_COMPARES = frozenset({"cmpsb", "cmpsw", "cmpsd", "scasb", "scasw", "scasd"})
 
 
 def _merge_flag_states(states):
@@ -102,12 +108,17 @@ def _merge_zero_flag(states):
     return ("__zf_from_dest", [states[0][1][0]])
 
 
-def _incoming_flag_state(sources, known, is_entry):
+def _incoming_flag_state(sources, known, is_entry, caller_flags=False):
     """The flag state a block inherits, or None when it cannot be known.
 
     A predecessor with no computed state yet makes the result unknown rather
     than guessed: that costs a fallback condition and never a wrong one.
+    An entry that reads its caller's flags (caller_flags) starts from
+    g_eflags, which the caller published.
     """
+    if is_entry and caller_flags:
+        return _merge_flag_states([("eflags", []),
+                                  *(known[p] for p in sources if p in known)])
     if is_entry or not sources:
         return None
     if not all(p in known for p in sources):
@@ -412,9 +423,44 @@ _FLAG_READERS = frozenset({
 _FLAG_WRITERS = frozenset({
     "add", "sub", "cmp", "test", "and", "or", "xor", "inc", "dec", "neg",
     "shl", "sal", "shr", "sar", "mul", "imul", "bsf", "bsr", "bt", "bts",
-    "btr", "btc", "cmpxchg", "xadd", "popf", "popfd", "sahf", "comiss",
+    "btr", "btc", "cmpxchg", "cmpxchg8b", "xadd", "popf", "popfd", "sahf", "comiss",
     "ucomiss", "comisd", "ucomisd", "fcomi", "fcomip", "fucomi", "fucomip",
 })
+
+# The flags a call boundary hands over, in two parts: CF, which stc and clc
+# set alone, and the rest, which inc and dec set without touching CF.
+_CARRY = frozenset({"cf"})
+_OTHER_FLAGS = frozenset({"zf"})
+_ALL_FLAGS = _CARRY | _OTHER_FLAGS
+_CARRY_CONDITIONS = {
+    "b": _CARRY, "nae": _CARRY, "c": _CARRY,
+    "ae": _CARRY, "nb": _CARRY, "nc": _CARRY,
+    "be": _ALL_FLAGS, "na": _ALL_FLAGS, "a": _ALL_FLAGS, "nbe": _ALL_FLAGS,
+}
+
+
+def _flags_read(insn):
+    """The parts of _ALL_FLAGS an instruction reads."""
+    m = insn.mnemonic
+    if m in ("adc", "sbb", "rcl", "rcr", "cmc", "salc"):
+        return _CARRY
+    if m in ("pushf", "pushfd", "lahf"):
+        return _ALL_FLAGS
+    if m == "into":
+        return _OTHER_FLAGS
+    if insn.is_cond_jump:
+        if m in ("loop", "jecxz", "jcxz"):
+            return frozenset()
+        cc = m[4:] if m.startswith("loop") else m[1:]
+    elif m.startswith("fcmov"):
+        cc = m[5:]
+    elif m.startswith("cmov"):
+        cc = m[4:]
+    elif m.startswith("set"):
+        cc = m[3:]
+    else:
+        return frozenset()
+    return _CARRY_CONDITIONS.get(cc, _OTHER_FLAGS)
 
 
 
@@ -525,12 +571,33 @@ class FunctionTranslator:
         # (end, last instruction) of cut bodies already warned about: the
         # tail_jump_aliases that share a cut parent's end would repeat it.
         self._teardown_reported = set()
+        # _flag_boundaries, computed once the function list is final.
+        self._flag_plan = None
         # The guest CPU's quantum check at every loop back edge
         # (RECOMP_BACK_EDGE), with --back-edge-yield; off, edges stay bare.
         self.back_edge_yield = False
+        # --split-functions: functions over this many lines of C become
+        # chunks (function_split.py); 0 leaves every function whole.
+        self.split_lines = 0
+        self.split_report = collections.Counter()
+
+    def _split(self, code):
+        """Apply --split-functions to one translated function and count it."""
+        if not code or not self.split_lines:
+            return code
+        code, outcome = split_function(code, self.split_lines)
+        kind, *rest = outcome.split(":")
+        if kind == "split":
+            self.split_report["split"] += 1
+            self.split_report["chunks"] += int(rest[0])
+            self.split_report["cross_jumps"] += int(rest[1])
+        elif kind == "whole":
+            self.split_report[f"whole ({rest[0]})"] += 1
+        return code
 
     def discover_static_indirect_targets(self, *, coalescing=False):
         """Recover callbacks and the gap entries their bodies reference."""
+        self._flag_plan = None
         # _recover_cfg reads only the image, so one run can share results.
         self._reach_memo = {}
         callers = None
@@ -618,7 +685,7 @@ class FunctionTranslator:
                 if not raw_bytes:
                     continue
                 instructions = self.disasm.disassemble_function(
-                    raw_bytes, caller, end)
+                    raw_bytes, caller, end, cache=True)
             # Linear decoding runs on through inline data and past exits;
             # only reachable code names constants, and a callback accepted for
             # its linear ret also takes its tables and callees from it.
@@ -952,6 +1019,8 @@ class FunctionTranslator:
         and a decoded CFG covering the requested extent without gaps. Reject
         mismatches before changing any function metadata.
         """
+        self._flag_plan = None
+
         def reject(reason):
             raise ValueError(
                 f"Invalid recovery coalescence "
@@ -1273,6 +1342,7 @@ class FunctionTranslator:
         if self._ownership_ready:
             return
         self._ownership_ready = True
+        self._flag_plan = None
 
         by_section = {}
         weak_by_section = {}
@@ -1360,6 +1430,7 @@ class FunctionTranslator:
 
         Run after discover_cfg_ownership, which settles translated bounds.
         """
+        self._flag_plan = None
         self._extend_over_trailing_tables()
         sites = []
         for start, info in self.func_db.items():
@@ -1374,7 +1445,8 @@ class FunctionTranslator:
                 end = info.get("end", start)
                 raw_bytes = self._read_func_bytes(start, end)
                 instructions = (
-                    self.disasm.disassemble_function(raw_bytes, start, end)
+                    self.disasm.disassemble_function(
+                        raw_bytes, start, end, cache=True)
                     if raw_bytes else [])
                 known = {}
             for insn in instructions:
@@ -1453,6 +1525,14 @@ class FunctionTranslator:
 
         A tail_jump_alias entry is a second entry into another body, so it
         does not bound the gap.
+
+        A compiled switch is laid out the other way: the arms follow the
+        dispatch, a ret often ends the listed function before them, and the
+        table comes last, dword-aligned with filler (mov edi, edi). The
+        function list can take that filler for a weak entry of its own, which
+        ends the gap just short of the table. A weak entry less than four
+        bytes before one of the function's tables is the table's padding, so
+        it does not bound the gap either.
         """
         bounds = sorted(
             addr for addr, info in self.func_db.items()
@@ -1489,21 +1569,32 @@ class FunctionTranslator:
         following = bisect.bisect_right(bounds, start)
         if following >= len(bounds) or bounds[following] <= end:
             return None
+        raw_bytes = self._read_func_bytes(start, end)
+        if not raw_bytes:
+            return None
+        tables = [
+            insn.operands[0].mem_disp
+            for insn in self.disasm.disassemble_function(raw_bytes, start, end)
+            if insn.mnemonic == "jmp" and insn.jump_target is None
+            and insn.operands and insn.operands[0].type == "mem"
+            and insn.operands[0].mem_index
+            and not insn.operands[0].mem_base
+        ]
+        # Step over weak entries that are only a table's alignment filler.
+        while (following < len(bounds)
+               and any(0 <= table - bounds[following] < 4 for table in tables)
+               and not self._is_strong_entry(
+                   self.func_db[bounds[following]], bounds[following])):
+            following += 1
+        if following >= len(bounds):
+            return None
         upper = bounds[following]
         # The next start can be in the next section (Spartan's last D3D
         # function before D3DX); the arms and tables never are.
         section = _config.section_at(start)
         if section is not None and section.is_code:
             upper = min(upper, _config.readable_end(section))
-        raw_bytes = self._read_func_bytes(start, end)
-        if not raw_bytes or not any(
-                insn.mnemonic == "jmp" and insn.jump_target is None
-                and insn.operands and insn.operands[0].type == "mem"
-                and insn.operands[0].mem_index
-                and not insn.operands[0].mem_base
-                and start <= insn.operands[0].mem_disp < upper
-                for insn in self.disasm.disassemble_function(
-                    raw_bytes, start, end)):
+        if not any(start <= table < upper for table in tables):
             return None
         recovered = self._recover_cfg(start, upper, set(), set())
         if recovered is None or not recovered[1]:
@@ -1814,6 +1905,10 @@ class FunctionTranslator:
     _CARRY_CC = frozenset({
         "b", "nae", "c", "ae", "nb", "nc", "be", "na", "a", "nbe",
     })
+    # shl's OF is the result's sign XOR the carry out, so these read _cf too.
+    _OF_CC = frozenset({
+        "o", "no", "l", "nge", "ge", "nl", "le", "ng", "g", "nle",
+    })
 
     @staticmethod
     def _function_needs_cf(instructions):
@@ -1834,15 +1929,19 @@ class FunctionTranslator:
                 cc = m[3:]
             elif m.startswith("cmov") and len(m) > 4:
                 cc = m[4:]
+            elif m.startswith("fcmov") and len(m) > 5:
+                cc = m[5:]
             elif m in ("pushfd", "lahf"):
                 # Both copy CF out of the tracked setter, through _cf when
                 # that setter keeps its carry there.
                 cc = "b"
             if (cc in FunctionTranslator._CARRY_CC
                     and (last_setter in CF_TRACKED
-                         or last_setter in ("inc", "dec")
+                         or last_setter in ("inc", "dec", "rol", "ror")
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
+                return True
+            if cc in FunctionTranslator._OF_CC and last_setter in ("shl", "sal"):
                 return True
             if m in FLAG_SETTERS or m in _EFLAGS_SETTERS:
                 last_setter = m
@@ -1855,6 +1954,227 @@ class FunctionTranslator:
                 # A carry test after popfd reads g_eflags, not _cf.
                 last_setter = None
         return False
+
+    def _flag_boundaries(self):
+        """Which calls, rets and tail jumps must carry the flags in g_eflags.
+
+        A boundary carries them only when its far side reads them before
+        setting its own: a jcc after a call to a helper that answers in ZF
+        or CF, or an entry that reads its caller's flags. Compiled code has
+        a handful of such sites, and publishing at every boundary made
+        Wreckless's source a third larger, so one pass over every function
+        finds them and translation publishes only there.
+
+        Returns (reads_in, passes_in, ret_live, live_after): the functions
+        whose caller's flags reach a reader, those whose caller's flags may
+        reach their ret unchanged, those whose flags at ret are read (None
+        when an indirect call or jump makes that all of them), and the call
+        sites whose returned flags are read.
+        """
+        if self._flag_plan is not None:
+            return self._flag_plan
+        facts = []
+        for start, info in self.func_db.items():
+            recovered = self._recovered_cfg.get(start)
+            end = (recovered["end"] if recovered
+                   else info.get("end") or start + info.get("size", 0))
+            if end <= start:
+                continue
+            if recovered:
+                instructions = recovered["instructions"]
+            else:
+                raw = self._read_func_bytes(start, end)
+                instructions = (self.disasm.scan_function(raw, start, end)
+                                if raw else [])
+            if not instructions:
+                continue
+            by_address = {insn.address: insn for insn in instructions}
+            calls = [(insn.address, insn.call_target,
+                      self._flag_uses(by_address, insn.end_address, start, end))
+                     for insn in instructions if insn.is_call]
+            # Where this function's ret obligation goes: a tail jump's target
+            # returns to this function's caller.
+            tails = set()
+            for insn in instructions:
+                if insn.is_branch and insn.jump_target is None:
+                    if not self._is_switch_jump(insn):
+                        tails.add(None)
+                elif insn.is_branch and not start <= insn.jump_target < end:
+                    tails.add(insn.jump_target)
+            last = instructions[-1]
+            if (end in self.func_db and not last.is_terminator
+                    and last.mnemonic not in ("int3", "ud2", "hlt", "iret", "iretd")):
+                tails.add(end)
+            facts.append((start, self._flag_uses(by_address, start, start, end),
+                          calls, tails))
+
+        # First what each entry and each call's return point does with the
+        # flags it holds, whoever called: they reach a reader, or they may
+        # reach the function's ret unchanged. A callee or tail target that
+        # passes them on hands them to the point after it.
+        reads_in, passes_in, reads_after, passes_after = set(), set(), set(), set()
+
+        def reaches(uses):
+            reads = passes = False
+            for use in uses:
+                if use == "read":
+                    reads = True
+                elif use == "ret":
+                    passes = True
+                elif use[0] == "call" and use[1] is not None:
+                    _, target, site = use
+                    reads |= target in reads_in or (
+                        target in passes_in and site in reads_after)
+                    passes |= target in passes_in and site in passes_after
+                elif use[0] == "tail" and use[1] is not None:
+                    reads |= use[1] in reads_in
+                    passes |= use[1] in passes_in
+            return reads, passes
+
+        points = [(start, entry, reads_in, passes_in)
+                  for start, entry, _, _ in facts]
+        points += [(site, uses, reads_after, passes_after)
+                   for _, _, calls, _ in facts for site, _, uses in calls]
+        changed = True
+        while changed:
+            changed = False
+            for key, uses, read_set, pass_set in points:
+                reads, passes = reaches(uses)
+                if reads and key not in read_set:
+                    read_set.add(key)
+                    changed = True
+                if passes and key not in pass_set:
+                    pass_set.add(key)
+                    changed = True
+
+        # Then which rets are read: a call's returned flags are when they
+        # reach a reader, or pass to a ret that is read itself, and a tail
+        # jump's target returns to the jumping function's caller.
+        ret_live, live_after, every_ret = set(), set(reads_after), False
+        changed = True
+        while changed:
+            changed = False
+            for start, _, calls, tails in facts:
+                returns = every_ret or start in ret_live
+                for site, target, _ in calls:
+                    if returns and site in passes_after and site not in live_after:
+                        live_after.add(site)
+                        changed = True
+                    if site in live_after and target not in ret_live:
+                        ret_live.add(target)
+                        every_ret = every_ret or target is None
+                        changed = True
+                if returns:
+                    for target in tails - ret_live:
+                        ret_live.add(target)
+                        every_ret = every_ret or target is None
+                        changed = True
+        self._flag_plan = (frozenset(reads_in), frozenset(passes_in),
+                           None if every_ret else frozenset(ret_live),
+                           frozenset(live_after))
+        return self._flag_plan
+
+    @staticmethod
+    def _is_switch_jump(insn):
+        """jmp [table + reg*4]: an indexed jump that stays in its function."""
+        return "[" in insn.op_str and "*" in insn.op_str
+
+    def _flag_uses(self, by_address, address, start, end):
+        """What sees the flags at address before something sets them.
+
+        A set of "read", "ret", ("call", target, site) and ("tail", target).
+        CF is followed apart from the rest, since stc and clc set only CF and
+        inc and dec everything but; a shift whose count may be zero sets
+        nothing. A switch's arms are not followed, so its jump is a read.
+        """
+        from .lifter import FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED
+
+        def sets(insn):
+            m = insn.mnemonic
+            if m in ("inc", "dec"):
+                return _OTHER_FLAGS
+            if m in ("stc", "clc", "cmc"):
+                return _CARRY
+            if m in ("shl", "sal", "shr", "sar", "shld", "shrd",
+                     "rol", "ror", "rcl", "rcr"):
+                try:
+                    count = int(insn.op_str.rsplit(",", 1)[-1], 0)
+                except ValueError:  # by cl: may be zero
+                    return frozenset()
+                if not count & 31:
+                    return frozenset()
+                return _CARRY if m in ("rol", "ror", "rcl", "rcr") else _ALL_FLAGS
+            if (m in FLAG_SETTERS or m in _EFLAGS_SETTERS
+                    or m in _FLAGS_UNDEFINED or m in _FLAG_WRITERS
+                    or m in _FPU_COMPARES or m in _STRING_COMPARES):
+                return _ALL_FLAGS
+            return frozenset()
+
+        uses, pending, seen = set(), [(address, _ALL_FLAGS)], set()
+        while pending:
+            at, unset = pending.pop()
+            while (at, unset) not in seen:
+                seen.add((at, unset))
+                insn = by_address.get(at)
+                if insn is None:
+                    if at == end and end in self.func_db:
+                        uses.add(("tail", end))
+                    break
+                m = insn.mnemonic
+                if _flags_read(insn) & unset:
+                    uses.add("read")
+                    break
+                if insn.is_call:
+                    uses.add(("call", insn.call_target, insn.address))
+                    break
+                if insn.is_ret:
+                    uses.add("ret")
+                    break
+                unset -= sets(insn)
+                if not unset or m in ("int3", "ud2", "hlt", "iret", "iretd"):
+                    break
+                if insn.is_branch:
+                    target = insn.jump_target
+                    if target is None:
+                        uses.add("read" if self._is_switch_jump(insn) else ("tail", None))
+                        break
+                    if start <= target < end:
+                        pending.append((target, unset))
+                    else:
+                        uses.add(("tail", target))
+                    if insn.is_jump:
+                        break
+                at = insn.end_address
+        return uses
+
+    def _flag_sites(self, start, instructions, fallthrough_target):
+        """The addresses in this function that publish the flags, and
+        whether falling off its end into the next function must too."""
+        reads_in, passes_in, ret_live, live_after = self._flag_boundaries()
+        returns = ret_live is None or start in ret_live
+        sites = set()
+        for insn in instructions:
+            if insn.is_call:
+                # An indirect call's target is unknown here, and no compiler
+                # passes flags into or through a call, so it never publishes.
+                target = insn.call_target
+                carry = target in reads_in or (
+                    target in passes_in and insn.address in live_after)
+            elif insn.is_ret:
+                carry = returns
+            elif insn.is_branch and insn.jump_target is None:
+                carry = returns and not self._is_switch_jump(insn)
+            elif insn.is_branch:
+                target = insn.jump_target
+                carry = self.lifter._is_external_target(target) and (
+                    target in reads_in or (returns and target in passes_in))
+            else:
+                carry = False
+            if carry:
+                sites.add(insn.address)
+        falls = fallthrough_target in reads_in or (
+            returns and fallthrough_target in passes_in)
+        return frozenset(sites), falls
 
     def _func_has_prologue(self, instructions):
         """Check if function starts with push ebp; mov ebp, esp."""
@@ -2468,7 +2788,8 @@ class FunctionTranslator:
 
         # Disassemble
         instructions = (recovered["instructions"] if recovered else
-                        self.disasm.disassemble_function(raw_bytes, start, end))
+                        self.disasm.disassemble_function(
+                            raw_bytes, start, end, cache=True))
         if not instructions:
             return [], []
         authoritative_jump_tables = self._authoritative_jump_tables(
@@ -2486,60 +2807,100 @@ class FunctionTranslator:
         # become a block leader, so it gets no label and its `goto` is dropped
         # as dead code. Re-decode at every newly discovered leader and refresh
         # the computed-edge census until both describe the same instruction set.
-        if recovered is None:
-            resync = set()
-            while True:
-                missing = switch_leaders - {
-                    insn.address for insn in instructions}
-                new_missing = missing - resync
-                if not new_missing:
-                    break
-                resync.update(new_missing)
-                instructions = self.disasm.disassemble_function(
-                    raw_bytes, start, end, resync=resync)
-                if not instructions:
-                    return [], []
-                (imm_refs, computed_jump_edges, debug_slide_int3s,
-                 debug_slide_bypasses,
-                 switch_leaders) = self._control_flow_census(
-                     instructions, start, end, coalesced)
+        resync = set()
+        while True:
+            if recovered is None:
+                while True:
+                    missing = switch_leaders - {
+                        insn.address for insn in instructions}
+                    new_missing = missing - resync
+                    if not new_missing:
+                        break
+                    resync.update(new_missing)
+                    instructions = self.disasm.disassemble_function(
+                        raw_bytes, start, end, resync=resync, cache=True)
+                    if not instructions:
+                        return [], []
+                    (imm_refs, computed_jump_edges, debug_slide_int3s,
+                     debug_slide_bypasses,
+                     switch_leaders) = self._control_flow_census(
+                         instructions, start, end, coalesced)
 
-        self.lifter.imm_code_refs = imm_refs
+            self.lifter.imm_code_refs = imm_refs
 
-        # Build basic blocks
-        forced = getattr(self, "_forced_leaders", None)
-        if forced:
-            switch_leaders = set(switch_leaders or ()) | {
-                a for a in forced if start < a < end}
-        blocks = self.disasm.build_basic_blocks(
-            instructions, start, end,
-            extra_leaders=switch_leaders if switch_leaders else None,
-            stop_mnemonics=("ud2", "hlt", "iret", "iretd")
-            if coalesced else ("iret", "iretd"))
-        block_starts = {block.start for block in blocks}
-        for block in blocks:
-            last = block.last_insn
-            if last is None:
-                continue
-            for target in computed_jump_edges.get(last.address, ()):
-                if target in block_starts and target not in block.successors:
-                    block.successors.append(target)
-        if coalesced:
+            # Build basic blocks
+            forced = getattr(self, "_forced_leaders", None)
+            if forced:
+                switch_leaders = set(switch_leaders or ()) | {
+                    a for a in forced if start < a < end}
+            blocks = self.disasm.build_basic_blocks(
+                instructions, start, end,
+                extra_leaders=switch_leaders if switch_leaders else None,
+                stop_mnemonics=("ud2", "hlt", "iret", "iretd")
+                if coalesced else ("iret", "iretd"))
+            block_starts = {block.start for block in blocks}
             for block in blocks:
-                bypass = (debug_slide_bypasses.get(block.last_insn.address)
-                          if block.last_insn is not None else None)
-                if bypass is not None:
-                    slide = block.last_insn.end_address
-                    block.successors = [
-                        bypass if successor == slide else successor
-                        for successor in block.successors
-                    ]
-                    if bypass not in block.successors:
-                        block.successors.append(bypass)
-                if (block.last_insn is not None
-                        and block.last_insn.mnemonic == "int3"
-                        and block.last_insn.address not in debug_slide_int3s):
-                    block.successors = []
+                last = block.last_insn
+                if last is None:
+                    continue
+                for target in computed_jump_edges.get(last.address, ()):
+                    if target in block_starts and target not in block.successors:
+                        block.successors.append(target)
+            if coalesced:
+                for block in blocks:
+                    bypass = (debug_slide_bypasses.get(block.last_insn.address)
+                              if block.last_insn is not None else None)
+                    if bypass is not None:
+                        slide = block.last_insn.end_address
+                        block.successors = [
+                            bypass if successor == slide else successor
+                            for successor in block.successors
+                        ]
+                        if bypass not in block.successors:
+                            block.successors.append(bypass)
+                    if (block.last_insn is not None
+                            and block.last_insn.mnemonic == "int3"
+                            and block.last_insn.address not in debug_slide_int3s):
+                        block.successors = []
+
+            # Linear decoding also sees inline tables and padding after
+            # returns. Only executable CFG edges (including the computed-edge
+            # census) can make those blocks part of this function. Immediate
+            # code addresses stay too: an intra-function register jmp may
+            # reach them by a goto the CFG could not prove (_lift_jmp).
+            by_start = {block.start: block for block in blocks}
+            reachable = set()
+            pending = [start, *imm_refs]
+            while pending:
+                address = pending.pop()
+                if address in reachable or address not in by_start:
+                    continue
+                reachable.add(address)
+                pending.extend(by_start[address].successors)
+            if recovered is not None:
+                break
+            # A direct jump to code just past an inline table lands on bytes
+            # the table's decode swallowed, the same way a switch target does.
+            # Only reachable edges count, so branches decoded from the table
+            # data itself cannot force a resync.
+            new_missing = {
+                target for address in reachable
+                for target in by_start[address].successors
+                if target not in by_start and start <= target < end
+            } - resync
+            if not new_missing:
+                break
+            resync.update(new_missing)
+            instructions = self.disasm.disassemble_function(
+                raw_bytes, start, end, resync=resync, cache=True)
+            if not instructions:
+                return [], []
+            (imm_refs, computed_jump_edges, debug_slide_int3s,
+             debug_slide_bypasses,
+             switch_leaders) = self._control_flow_census(
+                 instructions, start, end, coalesced)
+        blocks = [block for block in blocks if block.start in reachable]
+        instructions = [insn for block in blocks for insn in block.instructions]
         return instructions, blocks
 
     def entry_stub(self, addr, name):
@@ -2591,7 +2952,7 @@ class FunctionTranslator:
         frame = "    ebp = g_seh_ebp;\n" if "uint32_t ebp" in code[:first] else ""
         entry = (f"\n    /* entered at 0x{addr:08X}, inside 0x{fstart:08X} */\n"
                  f"{frame}    goto loc_{addr:08X};\n")
-        return code[:first] + entry + code[first:]
+        return self._split(code[:first] + entry + code[first:])
 
     def translate_function(self, func_addr, func_info):
         """
@@ -2714,7 +3075,8 @@ class FunctionTranslator:
                 and not (start <= insn.jump_target < end))
             for insn in instructions
         )
-        if has_tail_jump or fallthrough_target is not None:
+        if (has_tail_jump or fallthrough_target is not None
+                or any(insn.mnemonic == "call" for insn in instructions)):
             used_regs.add("ebp")
 
 
@@ -2866,7 +3228,8 @@ class FunctionTranslator:
         # cmpxchg belongs here too: it snapshots the compare it performed,
         # because eax may be replaced before the branch reads the result.
         if any(insn.mnemonic in ("cmp", "test", "bsf", "bsr", "cmpxchg",
-                                 "lock cmpxchg", "inc", "dec", "sahf", "fcomi",
+                                 "lock cmpxchg", "cmpxchg8b",
+                                 "lock cmpxchg8b", "inc", "dec", "imul", "mul", "sahf", "fcomi",
                                  "fcomip", "fcompi", "fucomi", "fucomip", "fucompi")
                or insn.mnemonic.removeprefix("lock ") in _RESULT_SNAPSHOT_SETTERS
                for insn in instructions):
@@ -2903,15 +3266,28 @@ class FunctionTranslator:
         # reads is the lifter's tracking rule, mirrored here so only the
         # functions that consume CF declare it: computing it beside every add
         # in the image would be a line per add in 48,000 functions.
-        has_carry = self._function_needs_cf(instructions)
+        # A function that hands its flags across a call boundary produces CF
+        # for the reader on the far side, and one that reads its caller's
+        # flags starts from the carry the caller published.
+        reads_in, _, _, live_after = self._flag_boundaries()
+        caller_flags = start in reads_in
+        publish_sites, publish_tail = self._flag_sites(
+            start, instructions, fallthrough_target)
+        self.lifter.flag_publish_sites = publish_sites
+        self.lifter.flag_live_returns = live_after
+        has_carry = (self._function_needs_cf(instructions)
+                     or bool(publish_sites) or publish_tail)
         if has_carry:
-            lines.append(f"    int _cf = 0; /* carry flag */")
+            carry_in = "g_eflags & 1u" if caller_flags else "0"
+            lines.append(f"    int _cf = {carry_in}; /* carry flag */")
         # Only functions that consume CF pay for producing it: an adc/sbb
         # reading a never-written _cf silently drops every carry, which
         # corrupts multi-word arithmetic (add/adc pairs) and the shr/adc
         # idiom MSVC emits for odd trailing elements.
         self.lifter.needs_cf = has_carry
-        self.lifter.publishes_ebp = self._func_owns_a_frame(instructions)
+        # EBP is also a general register in frame-pointer-omitted code, so any
+        # function that uses it or calls out publishes it, not only frame owners.
+        self.lifter.publishes_ebp = "ebp" in used_regs
 
         # SSE and MMX are architectural state, declared globally by the
         # runtime exactly like the GPRs and the x87 stack. Declaring either
@@ -3022,7 +3398,8 @@ class FunctionTranslator:
                 changed = False
                 for bb in blocks:
                     incoming = _incoming_flag_state(
-                        preds[bb.start], out_state, bb.start == start)
+                        preds[bb.start], out_state, bb.start == start,
+                        caller_flags)
                     _, new_out = lift_basic_block(
                         self.lifter, bb, flag_state=incoming)
                     if out_state.get(bb.start) != new_out:
@@ -3039,7 +3416,7 @@ class FunctionTranslator:
         for insn in instructions:
             if insn.mnemonic == "jmp" and not insn.jump_target and insn.operands:
                 unseen_entries.update(self.lifter._analyze_switch_table(insn.operands))
-        edge_vars, edge_sets, block_lines = [], [], {}
+        edge_vars, edge_sets, block_lines, edge_inits = [], [], {}, {}
 
         for bb in blocks:
             # Emit label if this block is a branch target
@@ -3057,19 +3434,25 @@ class FunctionTranslator:
             # predecessor is known here even though it sits later in address
             # order.
             incoming = _incoming_flag_state(preds[bb.start], settled_state,
-                                            bb.start == start)
+                                            bb.start == start, caller_flags)
 
             stmts, out_state[bb.start] = lift_basic_block(
                 self.lifter, bb, flag_state=incoming)
 
             # A join whose predecessors disagree: let each edge evaluate the
             # condition (see _edge_flag_plan). Blocks that may be entered
-            # from somewhere the edge list does not know -- a switch table, a
-            # code address taken as an immediate, the function entry -- keep
-            # the fallback, since an unseen edge would leave the variable
-            # holding another edge's answer.
-            if incoming is None and bb.start != start and bb.start not in unseen_entries:
-                plan = _edge_flag_plan(bb, preds[bb.start], settled_state)
+            # from somewhere the edge list does not know -- a switch table or
+            # a code address taken as an immediate -- keep the fallback, since
+            # an unseen edge would leave the variable holding another edge's
+            # answer. An entry that reads its caller's flags knows that edge
+            # too: it arrives with g_eflags, so the variable starts with that
+            # edge's answer.
+            entry = bb.start == start
+            if (incoming is None and bb.start not in unseen_entries
+                    and (not entry or caller_flags)):
+                plan = _edge_flag_plan(
+                    bb, [*preds[bb.start], None] if entry else preds[bb.start],
+                    {**settled_state, None: ("eflags", [])} if entry else settled_state)
                 if plan:
                     m, conds = plan
                     var = f"_jf_{bb.start:08X}"
@@ -3078,6 +3461,8 @@ class FunctionTranslator:
                             stmts[k] = stmt.replace(f"_flags /* {m}", f"{var} /* {m}", 1)
                             edge_vars.append(var)
                             edge_sets.extend((p, var, c) for p, c in conds.items())
+                            if entry:
+                                edge_inits[var] = conds[None]
                             break
 
             if self.back_edge_yield:
@@ -3115,11 +3500,17 @@ class FunctionTranslator:
         if edge_vars:
             decl = next((k for k, ln in enumerate(lines) if "fallback flag var" in ln), None)
             if decl is not None:
-                lines.insert(decl + 1, "    int " + ", ".join(f"{v} = 0" for v in edge_vars)
+                lines.insert(decl + 1, "    int " + ", ".join(
+                    f"{v} = ({edge_inits[v]}) ? 1 : 0" if v in edge_inits else f"{v} = 0"
+                    for v in edge_vars)
                              + "; /* per-edge flags of joins */")
 
         # Continue into the next function when control runs off the bottom.
         if fallthrough_target is not None:
+            if publish_tail:
+                for stmt in publish_flags(out_state.get(blocks[-1].start),
+                                          "flags across call boundary"):
+                    lines.append(f"    {stmt}")
             if fallthrough_target in debug_slide_bypasses.values():
                 lines.append(f"loc_{fallthrough_target:08X}: ;")
             ft_name = self.lifter._call_target_name(fallthrough_target)
@@ -3178,7 +3569,11 @@ class FunctionTranslator:
         lines.append(f"}}")
         lines.append(f"")
 
-        return "\n".join(lines)
+        code = "\n".join(lines)
+        # An entry variant is split once entry_stub has added its entry jump.
+        if getattr(self, "_forced_leaders", None):
+            return code
+        return self._split(code)
 
     def _find_used_registers(self, instructions):
         """Find which 32-bit registers are referenced by any instruction."""
@@ -3236,10 +3631,12 @@ def _translate_worker_run(span):
     lifter = translator.lifter
     lifter.referenced_calls = {}
     lifter.unimplemented = {}
+    translator.split_report = collections.Counter()
     lo, hi = span
     codes = [translator.translate_function(addr, func_info)
              for addr, func_info in work[lo:hi]]
-    return codes, lifter.referenced_calls, lifter.unimplemented
+    return (codes, lifter.referenced_calls, lifter.unimplemented,
+            translator.split_report)
 
 
 class BatchTranslator:
@@ -3253,13 +3650,16 @@ class BatchTranslator:
                  trace_functions=None, force_returns=None,
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, back_edge_yield=False,
-                 entry_stubs=False):
+                 entry_stubs=False, split_functions=0):
         """back_edge_yield: RECOMP_BACK_EDGE at every loop back edge
         (--back-edge-yield; off by default). entry_stubs: an unresolved
-        target inside a function enters a copy of it (--entry-stubs)."""
+        target inside a function enters a copy of it (--entry-stubs).
+        split_functions: functions over this many lines of C are emitted as
+        chunks (--split-functions; 0, the default, leaves them whole)."""
         self.xbe_path = xbe_path
         self.back_edge_yield = back_edge_yield
         self.entry_stubs = entry_stubs
+        self.split_functions = split_functions
         # Per-site indirect-call targets. A saturated site reached more
         # targets than the runtime records, so it is never guarded.
         self.icall_sites = {}
@@ -3320,6 +3720,7 @@ class BatchTranslator:
             trace_functions=trace_functions,
             force_returns=force_returns, icall_sites=self.icall_sites)
         self.translator.back_edge_yield = self.back_edge_yield
+        self.translator.split_lines = self.split_functions
         self.translator.protected_function_starts = set(
             protected_function_starts or ())
         for explicit_helper in (seh_prolog, seh_epilog):
@@ -3483,6 +3884,7 @@ class BatchTranslator:
 
         stats["output_file"] = output_file
         stats["output_size"] = len(output_text)
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
 
         return stats
 
@@ -3522,8 +3924,8 @@ class BatchTranslator:
         order; returns the code (or None) of each.
 
         Functions translate independently of each other: what the lifter
-        carries from one to the next is only the two tallies, referenced_calls
-        and unimplemented. So the list is cut into contiguous runs, the runs
+        carries from one to the next is only its tallies, referenced_calls,
+        unimplemented and the split report. So the list is cut into contiguous runs, the runs
         go to worker processes, each with its own copy of the translator, and
         the results and tallies are joined back in list order -- the same
         output, byte for byte, as translating them here one after another.
@@ -3569,9 +3971,10 @@ class BatchTranslator:
             ctx = multiprocessing.get_context("spawn")
             with ctx.Pool(jobs, initializer=_translate_worker_init,
                           initargs=(blob,)) as pool:
-                for run_codes, calls, unimpl in pool.imap(
+                for run_codes, calls, unimpl, split in pool.imap(
                         _translate_worker_run, spans):
                     codes.extend(run_codes)
+                    self.translator.split_report.update(split)
                     lifter.referenced_calls.update(calls)
                     for m, addrs in unimpl.items():
                         lifter.unimplemented.setdefault(m, []).extend(addrs)
@@ -3944,6 +4347,7 @@ class BatchTranslator:
         stats["files"] = generated_files
         stats["num_chunks"] = len(chunks)
         stats["chunk_size"] = chunk_size
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
         return stats
 
     def _write_dispatch_table(self, translations, output_path, header_name):

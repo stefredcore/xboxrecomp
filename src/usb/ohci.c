@@ -9,6 +9,7 @@
 #include "ohci.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
+#include "../platform/mmio_decode_x86_64.h"
 #include "../kernel/xbox_memory_layout.h"
 #include "../kernel/kernel.h"
 #include "usb_gamepad.h"
@@ -21,12 +22,17 @@
 
 /* Where the registers can be trapped. They are answered by faulting on the
  * aperture and decoding the instruction that touched it: the x86-64 decoder
- * under a Win32 VEH, or the A64 decoder under a POSIX SIGBUS/SIGSEGV
- * handler. A host with neither leaves the model off (see xbox_OhciInit). */
+ * under a Win32 VEH, or one POSIX decoder per arch under a SIGBUS/SIGSEGV
+ * handler (A64 on arm64, x86-64 on Linux). A host with neither leaves the
+ * model off (see xbox_OhciInit). */
 #if defined(_WIN32)
 #  define OHCI_TRAP_WIN32 1
-#elif defined(__aarch64__)
-#  define OHCI_TRAP_POSIX_A64 1
+#elif defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+#  define OHCI_TRAP_POSIX 1
+#endif
+
+#if defined(__aarch64__)
+#define MMIO_CTX_PC(uc) A64_CTX_PC(uc)
 #endif
 
 /* The runtime maps guest memory at a fixed host offset. */
@@ -510,13 +516,21 @@ static int guest_ok(uint32_t va, uint32_t bytes)
  * never hands out contiguous memory that overlaps the image, so an address
  * inside it is the image. Sending that one to the window delivered the
  * descriptor where the driver never looked, and it reset the port and asked
- * again, forever. */
+ * again, forever.
+ *
+ * A heap page's name is its alias in the first RAM mirror
+ * (xbox_PhysRamName); fold it back to the heap address, as mcpx_apu_phys
+ * does, since guest_ok only admits RAM below the mapped size. XAPI's pad
+ * report buffer is one. */
 static uint32_t bus_resolve(uint32_t addr)
 {
     const volatile uint8_t *ram_named;
     const volatile uint8_t *contig_pages;
     uint32_t resolved = addr;
+    uint32_t alias = xbox_PhysRamAlias();
 
+    if (alias && addr >= alias && addr - alias < XBOX_CONTIG_SIZE)
+        return addr - alias;
     if (addr >= g_xbox_image_lo && addr < g_xbox_image_hi)
         resolved = addr;
     else if (addr < OHCI_CONTIG_SIZE) {
@@ -1394,7 +1408,7 @@ void xbox_OhciInit(void)
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
     }
-#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64)
+#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX)
     /* No decoder for this host's instructions, so a trapped access could not
      * be answered. Leave the aperture as plain memory -- the title then sees
      * no controller, exactly as with RECOMP_USB unset -- and say so. */
@@ -1502,7 +1516,7 @@ int xbox_OhciOwnsAddress(uint32_t xbox_va)
     return hc_for_with_base(xbox_va, NULL) != NULL;
 }
 
-#if defined(OHCI_TRAP_POSIX_A64) || defined(OHCI_TRAP_WIN32)
+#if defined(OHCI_TRAP_POSIX) || defined(OHCI_TRAP_WIN32)
 /* Both decoders hand over 8-byte accesses whole (ldr/str x or a d register
  * on A64, a REX.W mov on x86-64); the registers are 32-bit, so an 8-byte
  * access is two of them. */
@@ -1526,7 +1540,7 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
 
 int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
 {
-#if defined(OHCI_TRAP_POSIX_A64)
+#if defined(OHCI_TRAP_POSIX)
     ucontext_t *uc = (ucontext_t *)ctx;
     uint32_t base = 0;
     OhciController *hc = hc_for_with_base(xbox_va, &base);
@@ -1536,13 +1550,18 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
     if (!hc)
         return 0;
     off = xbox_va - base;
+#if defined(__aarch64__)
     ok = mmio_emulate_a64(uc, off, hc,
                           ohci_read_split, ohci_write_split);
+#else
+    ok = mmio_emulate_x86_64(uc, off, hc,
+                             ohci_read_split, ohci_write_split);
+#endif
     /* stdio in a signal handler, deliberately: see apu_mmio_hook.c. */
     if (!ok && hc->decode_fail++ < 20) {
         fprintf(stderr, "  [OHCI%d] undecoded access at +0x%03X: insn %08X\n",
                 hc->index, off,
-                *(const uint32_t *)(uintptr_t)A64_CTX_PC(uc));
+                *(const uint32_t *)(uintptr_t)MMIO_CTX_PC(uc));
         fflush(stderr);
     }
     return ok;

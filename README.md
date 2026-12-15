@@ -22,7 +22,7 @@ on, or find out what people are stuck on before you duplicate the effort.
 
 ### Recent Changes
 
-**Current version: v0.15.0 — _"Second Reading"_ (October 2026).**
+**Current version: v0.19.0 — _"Out of Turn"_ (December 2026).**
 See the [Changelog](#changelog) for what landed and when.
 
 ---
@@ -115,6 +115,17 @@ cmake --build build --config Release
 ```
 
 This produces the static libraries in the table above, plus the `platform` layer they share, in `build/src/*/Release/` (`build/src/*/` with a single-config generator). Link your game project against `xboxrecomp` (umbrella target) or individual libraries.
+
+On POSIX, a project that uses the NV2A pushbuffer executor directly can omit
+the bundled OpenGL D3D8 layer and its libepoxy dependency:
+
+```bash
+cmake -S . -B build -DXBOXRECOMP_BUILD_D3D8=OFF
+```
+
+When embedding xboxrecomp with `add_subdirectory`, a parent may instead define
+its own `xbox_d3d8` target before adding the toolkit. The default remains the
+bundled D3D11 implementation on Windows and OpenGL implementation on POSIX.
 
 **This repo builds libraries only — there is no game `.exe` here, and building it will never produce one.** The executable is built by *your* game project, which lives in its own directory and links these libraries. Start it by copying [`templates/new-game/`](templates/new-game/): it has the `CMakeLists.txt` that produces the `.exe` and the `main.c` that boots the guest. See [Getting Started, Step 6](docs/GETTING_STARTED.md#step-6-create-your-game-project).
 
@@ -256,6 +267,17 @@ A game repo describes itself in one `game.toml`, and the CLI provides pinned
 toolchains, cross-builds, packaging and a player build wizard. It is
 maintained outside this repo and tracks its tags. `regen.sh` and the steps
 above stay the documented route (#223).
+
+To emit a starter `game.toml` into a project copied from
+[`templates/new-game/`](templates/new-game/), from this toolkit's root:
+
+```bash
+py -3 -m tools.new_game ../mygame --toml
+```
+
+If `../mygame` does not exist yet, that command copies the template first.
+The file follows xboxrecomp-cli's `xbr new` schema; edit the title ID and
+pins before using the CLI.
 
 ### What To Expect
 
@@ -399,10 +421,33 @@ See [docs/technical/candidate-games.md](docs/technical/candidate-games.md) for a
 
 ## Projects Using This Toolkit
 
-- **[Burnout 3: Takedown](https://github.com/sp00nznet/burnout3)** — The origin title and most mature target. 22,097 functions lifted. An earlier build was playable to the main menu at 60fps, but leaned on hand-written menu and render scaffolding; that is being replaced with genuinely recompiled code, and the honest bring-up currently reaches engine/RenderWare init. Treat the old "playable" claim as retired until the recompiled path gets back there.
-- **[Xbox Dashboard](https://github.com/sp00nznet/xboxdashboard)** — The original Xbox system shell (build 3944); the toolkit on system software rather than a game. Nothing renders yet: the earlier "green orb at 60fps" was the project's own scaffolding drawing a disc, and has been retired along with the fake scene root and hand-rolled asset loader around it. What runs is the dashboard's own code — full init chain, its own D3D8 sizing and allocating its own 640x480 surfaces, its own NV2A pushbuffer, its own `default.xip` read. Its UI is driven by a **VRML97 + JavaScript scene engine** (text→bytecode compiler + stack-machine VM + node-class reflection registry), which is the piece still to come online.
-- **[Wreckless: The Yakuza Missions](https://github.com/sp00nznet/wreckless)** — Xbox launch title (2002). Custom engine, 3,407 functions, boots through CRT init into game main. Debugging early gameplay crash.
-- **[Blood Wake](https://github.com/sp00nznet/bloodwake)** — First-party Microsoft naval combat (2001). Stormfront Studios custom engine. 4,608 functions, 367K lines of C generated (99.1% success). Project scaffolded, working toward first build.
+Ports built on xboxrecomp, by sp00nznet and the community. The version column is
+the xboxrecomp release each project's toolkit copy is based on; "fork" means the
+project carries its own patches on top. Status comes from each project's own
+README (October 2026): **Playable** means you can play the game; **Booting** means
+the game's own code runs but does not reach gameplay yet; **Early** means the code
+is lifted to C but does not run yet. Follow the link for the full picture.
+
+Missing a project, or is a row out of date? Open a pull request that edits this table.
+
+| Game | Creator | Repository | xboxrecomp version | Platforms | Status |
+|------|---------|------------|--------------------|-----------|--------|
+| 007: Nightfire | [@limeylicious](https://github.com/limeylicious) | [limeylicious/Nightfire-Windows-Port](https://github.com/limeylicious/Nightfire-Windows-Port) | v0.8 | Windows | Playable |
+| Amped 2 | [@bertibertig](https://github.com/bertibertig) | [bertibertig/Amped2-Recomp](https://github.com/bertibertig/Amped2-Recomp) | v0.14.0 (fork) | Linux; Windows experimental | Playable |
+| BLiNX 2: Masters of Time & Space | [@apexJCL](https://github.com/apexJCL) | [apexJCL/blinx2-recomp](https://github.com/apexJCL/blinx2-recomp) | v0.14.0 (fork) | macOS, Linux / Steam Deck (Proton), Windows (untested) | Playable |
+| Blood Wake | [@sp00nznet](https://github.com/sp00nznet) | [sp00nznet/bloodwake](https://github.com/sp00nznet/bloodwake) | main | Windows | Early |
+| Burnout 3: Takedown | [@sp00nznet](https://github.com/sp00nznet) | [sp00nznet/burnout3](https://github.com/sp00nznet/burnout3) | v0.12.0 | Windows | Playable |
+| Dead or Alive Xtreme Beach Volleyball | [@NoRain211](https://github.com/NoRain211) | [NoRain211/doaxvb-re](https://github.com/NoRain211/doaxvb-re) | v0.5 (fork) | Windows, macOS, Linux | Playable |
+| Def Jam: Fight for NY | [@vyanhursky](https://github.com/vyanhursky) | [vyanhursky/DefJamFFNY-recomp](https://github.com/vyanhursky/DefJamFFNY-recomp) | v0.16.0 (fork) | Windows, macOS, Linux / Steam Deck | Playable |
+| Jet Set Radio Future | [@andeecollard](https://github.com/andeecollard) | [andeecollard/jsrf-recomp](https://github.com/andeecollard/jsrf-recomp) | v0.8.0 (fork) | macOS (Apple Silicon); Windows experimental | Playable |
+| Kung Fu Chaos | [@maxiumpro](https://github.com/maxiumpro) | [maxiumpro/kungfuchaos-recomp](https://github.com/maxiumpro/kungfuchaos-recomp) | fork | Windows | Playable |
+| Mortal Kombat: Deadly Alliance | [@FOTLabs](https://github.com/FOTLabs) | [FOTLabs/mkda-nx](https://github.com/FOTLabs/mkda-nx) | v0.12.0 (fork) | Nintendo Switch | Playable |
+| SSX 3 | [@koenhendriks](https://github.com/koenhendriks) | [koenhendriks/SSX3-recomp](https://github.com/koenhendriks/SSX3-recomp) | v0.13.1 (fork) | Windows, Linux | Playable |
+| SSX 3 | [@bertibertig](https://github.com/bertibertig) | [bertibertig/SSX3-Recomp](https://github.com/bertibertig/SSX3-Recomp) | v0.14.0 (fork) | Linux; Windows experimental | Playable |
+| SSX Tricky | [@MatiasRiveraC](https://github.com/MatiasRiveraC) | [MatiasRiveraC/SSX-Tricky-PC](https://github.com/MatiasRiveraC/SSX-Tricky-PC) | v0.5 (fork) | Windows | Playable |
+| StarCraft: Ghost | [@aknavj](https://github.com/aknavj) | [aknavj/scghost-recomp](https://github.com/aknavj/scghost-recomp) | v0.12.0 (fork) | Windows | Playable |
+| Wreckless: The Yakuza Missions | [@sp00nznet](https://github.com/sp00nznet) | [sp00nznet/wreckless](https://github.com/sp00nznet/wreckless) | main | Windows | Booting |
+| Xbox Dashboard (build 3944) | [@sp00nznet](https://github.com/sp00nznet) | [sp00nznet/xboxdashboard](https://github.com/sp00nznet/xboxdashboard) | main | Windows | Booting |
 
 ## How You Can Help
 
@@ -442,7 +487,7 @@ definitions — they are the real proof for the shift, flag and x87 work, and
 each is paired with a negative control that feeds the harness the pre-fix
 expression and requires it to fail. They need a C compiler on `PATH`, and
 **skip rather than fail without one**, so check the skip count: a clean run is
-916 passed / 0 skipped. If clang is installed but not on `PATH`:
+1097 passed / 3 skipped (platform skips on Windows). If clang is installed but not on `PATH`:
 
 ```bash
 export PATH="/c/Program Files/LLVM/bin:$PATH"   # Git Bash
@@ -560,6 +605,689 @@ third-party code we build on is credited in [NOTICE](NOTICE).
 Versions start at v0.1.0 with the initial public release; earlier entries were
 reconstructed from the commit history, so they are dated by when the work
 actually landed rather than by any tag that existed at the time.
+
+### v0.19.0 — *"Out of Turn"* (December 2026)
+
+*Forty-nine PRs, and the bugs that mattered most in them happened in the wrong
+order. A guest critical section's Leave could arrive before its waiter had
+made the semaphore to sleep on, so the wakeup went nowhere and the waiter slept
+on a free lock forever. Audio methods a title sent while the APU front end was
+trapped ran at once, ahead of the trap, and overwrote the method the interrupt
+routine was about to read; Halo then used a float as a voice index. A 32-bit
+`div` read its divisor again after the quotient had already replaced EAX. When
+the pushbuffer ring wrapped, the scan walked the commands before the title's
+JUMP, so Halo ran stale data as GPU commands. Each piece was right; it just
+came at the wrong moment.*
+
+**Contributed: NV2A fixed function and the software rasteriser**
+
+Most of this is Splinter Cell, Halo and Burnout 3 getting the parts of D3D's
+fixed-function pipeline the executor never had.
+
+- **Fixed-function geometry sent inline is transformed** (`INLINE_ARRAY`,
+  `SET_VERTEX*`), so Burnout 3's traffic lights and oncoming headlight glows
+  appear —
+  *[@rtaranu](https://github.com/rtaranu)* (#359)
+- **Emission and ambient come from the vertex colours** when the title asks,
+  so Splinter Cell's floors and walls are no longer dark brown —
+  *[@rtaranu](https://github.com/rtaranu)* (#362)
+- **Texture matrices and texture generation** (eye-space normal, reflection
+  vector and sphere map). The noise Splinter Cell scrolls over its night
+  vision now moves, and its office windows reflect a world that follows the
+  camera —
+  *[@rtaranu](https://github.com/rtaranu)* (#363, #364)
+- **The fixed function divides by w the way D3D's vertex programs do**, so a
+  pass drawn over it with depth `EQUAL` (Splinter Cell's lights) no longer
+  breaks into dots —
+  *[@rtaranu](https://github.com/rtaranu)* (#372)
+- **Shadow maps.** Depth textures are sampled with the shadow compare (#373).
+  A depth buffer read back as a colour texture gives its real depth words, not
+  a bright band across the top of the picture (#374). Polygon offset is
+  applied to filled triangles, so a surface no longer shadows itself in dotted
+  ripples (#375). Splinter Cell's lamps now cast the shadows of windows, blinds
+  and guards —
+  *[@rtaranu](https://github.com/rtaranu)*
+- **Colours and fog are interpolated in perspective**, as every NV2A
+  attribute is. A large triangle takes the colour of the right corner, and
+  Splinter Cell's light beams are no longer black —
+  *[@rtaranu](https://github.com/rtaranu)* (#376)
+- **The near-plane clip keeps a far corner's real weight** when that corner is
+  extremely far behind the eye, so Fable's cutscenes lose their tall white
+  wedges —
+  *[@rtaranu](https://github.com/rtaranu)* (#394)
+- **AY8 textures read as luminance and alpha** instead of opaque white:
+  Halo's crosshair, motion tracker, shield bar and sun mask —
+  *[@rtaranu](https://github.com/rtaranu)* (#360)
+- **A vertex program that writes only part of its position gets w = 1**, so
+  Halo's sun mask and water ripples stay on screen —
+  *[@rtaranu](https://github.com/rtaranu)* (#361)
+- **Interpolated depth stays inside its triangle's range.** A movie quad drawn
+  exactly at the far plane rounded to just past it in scattered pixels and
+  failed the depth test, which streaked Burnout 3's title, menus and tutorial
+  videos. The clamp is to the corners' own depths rather than the whole zeta
+  range, so geometry wholly beyond the far plane still stays hidden —
+  *[@Mr-NET247](https://github.com/Mr-NET247)* (#355)
+- **The three most common register-combiner programs run directly**
+  (texture × diffuse, with and without fog, and texture copy), checked bit for
+  bit against the interpreter over 329,760 cases: about 30% more frames in
+  Crash Tag Team Racing —
+  *[@Toys0125](https://github.com/Toys0125)* (#354)
+- On Windows, a batch below the threads' threshold counts one worker, as on
+  POSIX —
+  *[@rtaranu](https://github.com/rtaranu)* (#371)
+
+**Contributed: the pushbuffer**
+
+- **When the ring wraps, the segment scan follows the title's JUMP** instead
+  of guessing where the ring starts. A title that made a second D3D device
+  (Halo) ran stale data as GPU commands and crashed —
+  *[@rtaranu](https://github.com/rtaranu)* (#369)
+- **The segment scan stops at the end of the contiguous window**, rather than
+  following a CALL or JUMP onto the no-access page past it (Halo's first
+  frame) —
+  *[@rtaranu](https://github.com/rtaranu)* (#368)
+- **Software methods can trap to the title's own graphics interrupt**, as on
+  the console, so XDK 3925 titles such as Halo get past their first `Present`
+  instead of waiting forever for a flip. Windows only, off by default:
+  `RECOMP_PGRAPH_TRAP=1` —
+  *[@rtaranu](https://github.com/rtaranu)* (#377)
+- **Indices and inline vertices are taken in runs**, and
+  `RECOMP_PB_EXEC_VERBOSE` is no longer looked up on every draw —
+  *[@rtaranu](https://github.com/rtaranu)* (#365)
+- **Cheaper vblank-ack checks, and event-handle lookups that stop at the
+  highest slot in use**, which frees host CPU in titles that kick the GPU or
+  signal workers every frame (JSRF) —
+  *[@moff3tt](https://github.com/moff3tt)* (#388)
+
+**Contributed: kernel**
+
+- **`RtlTryEnterCriticalSection` uses the same lock as Enter and Leave.** It
+  kept a host-lock table of its own, so a lock a title took with TryEnter and
+  dropped with Leave was never released. Fable's loader froze at the end of
+  its intro movies —
+  *[@rtaranu](https://github.com/rtaranu)* (#379)
+- **A guest-bytes critical section no longer loses a wakeup** when a thread
+  starts waiting just as the owner releases (`RECOMP_CS_MODE=guest`) —
+  *[@rtaranu](https://github.com/rtaranu)* (#382)
+- **A new thread's TIB starts at its own IRQL**, not its creator's raised one.
+  MechAssault bug-checked (`0xA`) when its save worker exited at the end of a
+  mission —
+  *[@rtaranu](https://github.com/rtaranu)* (#396)
+- **Room for 32 live worker stacks** (was 8). Past the cap the run stops with a
+  message, where it used to run the worker inline and hang if the worker ever
+  idled. Fable keeps ten —
+  *[@rtaranu](https://github.com/rtaranu)* (#378)
+- **Read-only opens use the host's disk cache** despite no-buffering, so a
+  title that holds a lock across a stream read (MechAssault's music thread) no
+  longer stalls its main thread on every disk wait. Handles that can write
+  keep no-buffering —
+  *[@rtaranu](https://github.com/rtaranu)* (#366)
+- **A read on an asynchronous file leaves its position alone**, as on NT. A
+  loader that moves its own cursor (Burnout 2's `traffic.tra`) skipped every
+  other chunk and crashed loading a track. Under `RECOMP_ASYNC_IO`, on both
+  backends —
+  *[@rtaranu](https://github.com/rtaranu)* (#393)
+- **`RECOMP_ETH_LINK=0` reports no Ethernet cable**, so a title that asks for
+  a DHCP address at boot (Burnout 3) gives up at once instead of waiting out
+  ten seconds of timeouts —
+  *[@rtaranu](https://github.com/rtaranu)* (#381)
+
+**Contributed: audio**
+
+- **The APU holds a title's methods while its front end is trapped** and runs
+  them in order on resume, and **cuts a self-linked idle voice out of its
+  list**. JSRF's level music stopped dropping out and the game stopped
+  freezing after a few minutes; Halo hits the self-linked case too —
+  *[@moff3tt](https://github.com/moff3tt)* (#387)
+- **Only a trap writes `FEDECMETH`/`FEDECPARAM`**, so a method sent while the
+  front end is trapped cannot overwrite the one the interrupt routine reads —
+  *[@rtaranu](https://github.com/rtaranu)* (#367)
+- **Windows audio queues 6 × 512 samples (64 ms) by default**, so Def Jam:
+  Fight for NY no longer crackles through its opening scene in borderless
+  fullscreen, where each `Present` blocks on vblank. Closes #259 —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#344)
+- **macOS and Linux audio no longer underruns the moment the device opens**,
+  and on macOS the APU thread's waits are no longer coalesced into 100 ms gaps
+  during loading (Burnout 3's boot audio) —
+  *[@Mr-NET247](https://github.com/Mr-NET247)* (#356)
+- **`RECOMP_MUTE=1` silences the device and nothing else.** The mix, pacing
+  and the `RECOMP_AUDIO_WAV` recording carry on, so scripted runs stay quiet
+  and can still be checked for sound —
+  *[@koenhendriks](https://github.com/koenhendriks)* (#383)
+
+**Contributed: input**
+
+- **Pad movies.** `RECOMP_PAD_RECORD`, `RECOMP_PAD_MOVIE` and
+  `RECOMP_PAD_SYNC` record pad input against the title's own frame count and
+  replay it in segments joined by checkpoints, so a played session becomes a
+  repeatable regression test. Off and free when unset —
+  *[@moff3tt](https://github.com/moff3tt)* (#389)
+- **`xbox_FramebufferKeyPresses`** counts a key's presses since the last read,
+  so a hotkey polled once a frame no longer misses a quick tap —
+  *[@koenhendriks](https://github.com/koenhendriks)* (#384)
+
+**Contributed: the lifter**
+
+- **8- and 16-bit `div`/`idiv` divide AX or DX:AX** and write AL/AH or AX/DX,
+  where they divided EDX:EAX and overwrote both registers. `cwd` and
+  register-form `xadd` are lifted instead of being silent no-ops, and an
+  `adc`/`setc` after `rol`/`ror` reads the bit the rotate wrapped round —
+  *[@WNBDEV](https://github.com/WNBDEV)* (#348), reported by
+  *[@dean-k-pearce](https://github.com/dean-k-pearce)* (#318)
+- **`cmpxchg8b` is one atomic 64-bit compare-and-swap**, where it did nothing.
+  `InterlockedCompareExchange64` and SList push/pop retry loops spun forever or
+  wrongly believed they had won —
+  *[@Jawschamp](https://github.com/Jawschamp)* (#351)
+- **FPU state save and restore** (`fninit`, `fnstenv`/`fldenv`,
+  `fxsave`/`fxrstor`) **and `fxtract` are lifted.** Code that saved the FPU or
+  XMM state around its work got back whatever memory held. The `fnsave` image
+  now carries the tag word and reserved bits the CPU writes —
+  *[@Jawschamp](https://github.com/Jawschamp)* (#353)
+- **`pminub`, `pmaxub`, `pmulhuw` and `maskmovq`** on MMX registers are lifted
+  instead of skipped —
+  *[@Jawschamp](https://github.com/Jawschamp)* (#350)
+- **A jump table with null slots is read past the hole** (MSVC splitting one
+  dispatch across two tables), so its later arms are lifted: DOA2U's lobby
+  life and timer settings —
+  *[@NoRain211](https://github.com/NoRain211)* (#397)
+- **`mov edi, edi` filler before a switch table no longer cuts the function
+  short**, so its arms stay in the function. Alter Echo froze loading a save —
+  *[@WNBDEV](https://github.com/WNBDEV)* (#347)
+
+**Contributed: the recompiler and tools**
+
+- **`--split-functions N`** (opt-in) emits very large functions as chunks
+  that MSVC optimises quickly. Burnout 3's Release build drops from 7:09 to
+  1:17, with nothing left unoptimised —
+  *[@rtaranu](https://github.com/rtaranu)* (#392)
+- **Each function is decoded once** instead of three or four times: about 20%
+  faster translation, byte-identical output (#391). **The disassembler's tail
+  probes stop repeating their work**: function discovery is 1.5–2x faster on
+  large titles, byte-identical on Halo and Fallout: Brotherhood of Steel
+  (#390). **fpdiff splits the MSVC listing once**, about 4x faster (#385) —
+  *[@rtaranu](https://github.com/rtaranu)*
+- **`tools.new_game DIR --toml`** writes a starter `game.toml` for the
+  optional xboxrecomp-cli front end, as proposed on #223. The default
+  `templates/new-game` route is unchanged —
+  *[@Jawschamp](https://github.com/Jawschamp)* (#352)
+
+**Contributed: tests**
+
+- **The C tests and compiled pytest fixtures run side by side** under
+  `ctest -j` and `pytest -n` without overwriting each other's files —
+  *[@rtaranu](https://github.com/rtaranu)* (#386)
+- **Three guest-CPU checks test the lock's decision**, not which thread the
+  host happened to schedule, so they stop failing on a busy machine —
+  *[@rtaranu](https://github.com/rtaranu)* (#395)
+- **`-lm` is linked after the sources**, so the compile-and-run tests pass on
+  Debian and Ubuntu linkers, and on Windows clang, which has no libm —
+  *[@Jawschamp](https://github.com/Jawschamp)* (#345)
+- **The conformance snippets and the lifter fuzzer run directly on 64-bit
+  Linux** with gcc multilib, with no Docker image to build —
+  *[@WNBDEV](https://github.com/WNBDEV)* (#349)
+
+**Maintainer**
+
+- **Under `RECOMP_CS_MODE=guest`, Enter's claim of a zeroed critical section
+  left it marked free.** The claim set LockCount to -1 while the caller owned
+  it. A racing Enter could take it too, and the owner's Leave took LockCount to
+  -2, after which the section was stuck for good. Found in review of
+  #379/#382.
+- **The 32-bit `div`/`idiv` read their divisor once.** The second read came
+  after EAX held the quotient, so `div eax` gave the wrong remainder and
+  `div [eax+8]` read through the quotient. That is the other half of #318.
+- Merge-time fixes: #393's position save goes through the kernel's own file
+  calls, so the POSIX runtime builds; #352 escapes a quoted name and checks its
+  arguments before copying the template; #374's depth-texture lookup resolves
+  each buffer's address once rather than per texel; #389's recorded checkpoint
+  logs as a wait; #394's test gets the PGRAPH stubs #377 added to the
+  other fixtures; `RECOMP_MUTE` gets its environment-variables row.
+
+**Testing**
+
+- A clean run is now **1097 passed / 3 skipped** (all three are platform
+  skips on Windows: a POSIX-only symbol, a pthreads harness, and libm under the
+  MSVC ABI), up from 1023, plus 7,526 conformance vectors with no mismatches on
+  an AMD host, up from 6,368.
+
+### v0.18.0 — *"Wrong Grain"* (November 2026)
+
+*Thirty-two PRs, and most of them are the right thing counted in the wrong
+unit. The kernel handed out virtual memory on 4 KB boundaries where the console
+uses 64 KB, so Unreal Engine 2 freed Splinter Cell's level table into the wrong
+pool. The utility drive always reported 16 KB clusters, so Turok: Evolution,
+which asks for 64 KB, quit at boot. The voice processor ran a 256-sample period
+in one burst where the hardware runs a 32-sample frame every 0.67 ms. MSVC's
+`memcpy` jump table starts at slot 1, so a measurer that counted from slot 0
+found nothing there. In every case the value was close enough to look right.*
+
+**Contributed: kernel and memory**
+
+- **Kernel-chosen virtual addresses are 64 KB-aligned**, as on the console.
+  Unreal Engine 2's `FMallocXbox` indexes its pools by address bits 16-23, so a
+  4 KB-aligned pool straddled two slots. In Splinter Cell a live pool holding
+  the level table was released and re-zeroed, and the game crashed at startup —
+  *[@rtaranu](https://github.com/rtaranu)* (#331)
+- **A merged-away heap slot keeps its address.** The block table is
+  binary-searched by address, and zeroing a merged slot sent lookups to the
+  wrong block. That cost `MmGetPhysicalAddress` its names, and Dead or Alive
+  Xtreme Beach Volleyball's intro movie hissed on every lap —
+  *[@rtaranu](https://github.com/rtaranu)* (#330)
+- **Reused contiguous pages come back writable**, with the protection the
+  caller asked for. `MmAllocateContiguousMemoryEx` ignored `Protect`, so a
+  block a title had made read-only faulted when the allocator zeroed it —
+  *[@rtaranu](https://github.com/rtaranu)* (#337)
+- **Large free heap blocks are split.** A freed 6.8 MB streaming buffer was
+  handed whole to the next small request, so Kung Fu Chaos ran out of heap
+  when a load was cancelled and restarted. `RECOMP_HEAP_SPLIT=0` turns the
+  split off —
+  *[@maxiumpro](https://github.com/maxiumpro)* (#268)
+- **Heap pages are named by their RAM-mirror alias**, so a heap page and a
+  contiguous-window page never share a physical number. On Def Jam: Fight for
+  NY a fan translation's larger string table put a heap block over the music
+  stream's numbers and the music crackled. The OHCI fold from
+  *[@rtaranu](https://github.com/rtaranu)* keeps Splinter Cell's pad alive.
+  `RECOMP_PHYS_RAM_ALIAS=0` restores the old naming —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#286)
+- **The utility drive reports the cluster size the XBE asked for.** XAPI
+  formats the cache partition with the size in the init flags, then checks it.
+  Turok: Evolution asks for 64 KB and exited at boot —
+  *[@danfreitas97](https://github.com/danfreitas97)* (#321)
+- **Opt-in widescreen and 480p EEPROM flags** (`RECOMP_VIDEO_WIDESCREEN=1`,
+  `RECOMP_VIDEO_480P=1`), the follow-up to #301. The default stays NTSC 4:3
+  480i —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#320)
+- **Case folding runs on every host.** On a case-insensitive host the fold
+  returned early and handed back the spelling the title asked for, so macOS
+  and Linux resolved Burnout 3's `D:\tracks` to different names —
+  *[@dplewis](https://github.com/dplewis)* (#317)
+- **`FILE_NON_DIRECTORY_FILE` refuses a directory on POSIX**, as the Win32
+  backend already did —
+  *[@dplewis](https://github.com/dplewis)* (#316)
+
+**Contributed: audio**
+
+- **The voice processor runs one 32-sample frame at a time**, 0.67 ms apart as
+  on the hardware, instead of eight back to back and then a sleep. A title that
+  stops a voice and spins until the walk retires it waited up to 7 ms each
+  time, and Burnout 3's crash mode stops about 900 sounds in five minutes. On
+  by default; `RECOMP_APU_PACE_FRAMES=0` restores the old pacing —
+  *[@rtaranu](https://github.com/rtaranu)* (#341)
+- **Idle-voice traps take turns.** Each frame trapped on the first idle voice
+  in the list, so a voice the title left listed hid every one behind it.
+  MechAssault hung loading its first mission —
+  *[@rtaranu](https://github.com/rtaranu)* (#340)
+- **`voice_set_mask` writes its field atomically.** The frame thread's
+  envelope write could put back a `VOICE_OFF`'s active bit —
+  *[@rtaranu](https://github.com/rtaranu)* (#334)
+- **`RECOMP_APU_SSL_ADVANCE=1`** lets a stream voice go on through an empty
+  segment list, which is what DirectSound expects, instead of keeping it there
+  as xemu does. Off by default —
+  *[@rtaranu](https://github.com/rtaranu)* (#342)
+
+**Contributed: NV2A**
+
+- **2D quads sent with RHW 0 are drawn.** The reciprocal makes `w` infinite,
+  and the clip test dropped them: menus and movie frames went missing —
+  *[@rtaranu](https://github.com/rtaranu)* (#343)
+- **A colour clear marks its surface as drawn.** A frame that only cleared and
+  then CPU-blitted presented the previous buffer, so Splinter Cell's Bink intro
+  never showed —
+  *[@rtaranu](https://github.com/rtaranu)* (#332)
+- **A reusable fake-backend fixture and contract test**, the first step from
+  #306 —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#319)
+
+**Contributed: lifter and disassembler**
+
+- **xmm `pand`/`pandn`/`por`/`pxor`/`pcmpgtd`, `movq` on xmm, and
+  `fincstp`/`fdecstp` are lifted** instead of compiling to a comment. Every
+  remaining comment-only SSE and x87 fallback now counts as unimplemented and
+  shows under `RECOMP_UNIMPL`, so expect that report to grow —
+  *[@MattSG](https://github.com/MattSG)* (#329)
+- **`fcmovb`/`fcmovnb`/`fcmovbe`/`fcmovnbe` request carry tracking**, as `jcc`
+  and `cmov` already did; without it they read an undeclared `_cf` —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#314)
+- **A project can pin the x87 transcendentals.** Generated code calls
+  `recomp_sin` and friends, which use the host libm unless
+  `RECOMP_PORTABLE_MATH` supplies its own, so netplay and rollback get the
+  same bits on every host —
+  *[@NoRain211](https://github.com/NoRain211)* (#335)
+- **Direct jumps that land past an inline table are resynced.** The target
+  was swallowed by the table's decode and the `goto` dropped; Dead or Alive 3
+  lost a whole switch case and never reached character select —
+  *[@NoRain211](https://github.com/NoRain211)* (#275)
+- **Decoded instructions are reused across discovery passes**: the recomp
+  stage is 34-39% faster on four titles, for about 1 GB more peak memory —
+  *[@NoRain211](https://github.com/NoRain211)* (#336), measured by
+  *[@rtaranu](https://github.com/rtaranu)*
+- **A jump table indexed from slot 1 is measured**, so MSVC's `memcpy`
+  dispatch no longer ends the function at its own `jmp` —
+  *[@rtaranu](https://github.com/rtaranu)* (#338)
+- **Seed entries can mark an address `not_function`**, and observed seeds
+  are part of the cache key, so changing either takes effect on the next run —
+  *[@rtaranu](https://github.com/rtaranu)* (#339, #333)
+
+**Contributed: tools**
+
+- **`xiso unpack` skips disc names that would leave the output directory**
+  (`../x`, `a\..\b`) —
+  *[@MattSG](https://github.com/MattSG)* (#322)
+- **`func_id`**: an immediate in the last instruction of `.text` is read
+  (#325), a CRT name replaced by a longer signature is freed (#324), SSE chain
+  stubs are not capped at 120 bytes (#327), and RenderWare IDs match any
+  `RWnnActive` branch (#326) —
+  *[@MattSG](https://github.com/MattSG)*
+- **`rtti` reads stay inside file-backed bytes** and executable sections
+  count as code (#328), and **`abi_analysis --output` takes a bare file
+  name** (#323) —
+  *[@MattSG](https://github.com/MattSG)*
+
+**Contributed: tests**
+
+- **Six regression tests stop being Windows-only.** Tests that really are
+  Windows-only now report a skip on POSIX instead of failing —
+  *[@dplewis](https://github.com/dplewis)* (#313)
+
+**Maintainer**
+
+- Utility-drive init-flag value 3 clamps to 64 KB rather than 128 KB (follow-up
+  to #321), and `RECOMP_PHYS_RAM_ALIAS` gets its environment-variables row.
+
+**Testing**
+
+- A clean run is now **1023 passed / 1 skipped** (the skip is a POSIX-only test on Windows), up from 988, plus
+  6,368 conformance vectors with no mismatches on an AMD host.
+
+### v0.17.0 — *"Empty Promises"* (November 2026)
+
+*Fifty-five PRs, and the thread through most of them is a call that said yes
+and did nothing. `NtSetTimerEx` returned success without arming a timer, so
+SSX On Tour's 60 Hz frame clock never ticked. `KeSetBasePriorityThread`
+handed a guest address to the host as a thread handle, so no title's thread
+priority was ever applied. `RECOMP_RASTER_THREADS` was documented and did
+nothing on POSIX, and `XC_VIDEO` promised widescreen and HDTV in a half-word
+XAPI never reads, so every title saw 0. Each one reported success, which is
+why none of them was found by looking for errors.*
+
+**Contributed: lifter**
+
+- **Flags no longer vanish at a call.** A helper that answers in ZF or CF
+  (`cmp eax, ecx; ret`, then `je` in the caller) lost them at the call: the
+  reader got the never-assigned `_flags` fallback. #197 fixed it by publishing
+  flags at every call and ret, which made generated C 32.7% larger. This
+  version finds only the boundaries whose far side reads the flags: on Dead or
+  Alive 2 Ultimate, 86 publish sites in 45 functions and +0.07% source. It
+  replaces #197 —
+  *[@NoRain211](https://github.com/NoRain211)* (#311)
+- **Narrow immediates are read at the destination's width.** `adc ax, -1`
+  added 0xFFFFFFFF, so the carry landed in bit 32 while CF was read from bit
+  16 —
+  *[@NoRain211](https://github.com/NoRain211)* (#278)
+- **OF and PF have rules after `adc`, `sbb`, `neg` and shifts by one**, and
+  narrow `sub` compares at its own width. `sub al, bl; jl` with al = 0x80 did
+  not branch, and `jo`/`jp` after these setters read the never-taken
+  `_flags`. 2,977,924 fpdiff vectors now cover every jcc and setcc after each
+  setter —
+  *[@NoRain211](https://github.com/NoRain211)* (#276)
+- **Shift counts are masked to 5 bits, narrow `mul`/`imul` write only their
+  own halves, and `fnsave`/`frstor` are lifted.** `shl al, 32` gave 0 where
+  the CPU leaves 1, and `mul bl` zeroed EDX —
+  *[@NoRain211](https://github.com/NoRain211)* (#277)
+- **Only blocks the CFG reaches are lifted.** Inline tables after a tail jump
+  decoded as instructions, and a table byte became a `jo` on `_flags` —
+  *[@NoRain211](https://github.com/NoRain211)* (#279)
+- **Frame-pointer-omitted EBP survives a call.** Only frame owners published
+  `ebp`, so a helper reading its caller's general-purpose EBP got a stale
+  value; in DOA3 a geometry helper saved a stale frame this way —
+  *[@NoRain211](https://github.com/NoRain211)* (#280)
+- **A lone switch arm followed by a null slot is a switch.** DOA2U's record
+  lookup lifted as an indirect tail jump to an arm with no entry of its own,
+  so the arm was unreachable —
+  *[@NoRain211](https://github.com/NoRain211)* (#310)
+- **`wbinvd` is a no-op**, not `RECOMP_UNIMPL`: guest memory is host memory —
+  *[@NoRain211](https://github.com/NoRain211)* (#309)
+- **`isatty` is a reserved name.** A guest function called `isatty` replaced
+  libc's on Linux, and startup crashed in `log_pump_start()` —
+  *[@christianbemerson](https://github.com/christianbemerson)* (#281)
+- **The unimplemented-instruction report says what is emitted**: a
+  `RECOMP_UNIMPL` call that can report or trap, not a "no-op comment" —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#299)
+- **`movsx` from `bp` and `sp` is pinned by a test**; a regression there
+  turns a Bink IDCT's negative values positive —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#244)
+
+**Contributed: disassembler**
+
+- **The disasm step is 5.6× faster on a large title.** v0.14.0's callback
+  probes built a new decoder per gap: 46,514 probes and 25 million Capstone
+  decodes on Def Jam: Fight for NY. They now share one cached decoder, and
+  the step goes from 516 s to 92 s with byte-identical output (#254) —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#255)
+- **The gap sweep leaves alias bodies whole.** v0.16.0's past-padding sweep
+  saw a vtable-only method's body as a gap and cut it at one of its own switch
+  arms; three of four arms fell outside, and the dispatch missed at run time
+  with the frame still on the stack. Out-of-line loop tails turned each `jcc`
+  into a call the same way —
+  *[@apexJCL](https://github.com/apexJCL)* (#262)
+
+**Contributed: kernel**
+
+- **`NtSetTimerEx` arms the timer**, and synchronization timers auto-reset.
+  It returned success and did nothing, so SSX On Tour's frame clock never
+  ticked: its "Saving..." screen waited forever and the intro movie stayed on
+  its first frame. The POSIX shim now honours the period too —
+  *[@Raajik](https://github.com/Raajik)* (#265)
+- **`Ke{Set,Query}BasePriorityThread` act on the host thread.** They passed
+  the guest object's address as a Windows `HANDLE`, so every call failed and
+  no priority was ever applied. Found on Kung Fu Chaos —
+  *[@maxiumpro](https://github.com/maxiumpro)* (#267)
+- **POSIX HANDLEs are table indices, not object pointers.**
+  `KeWaitForSingleObject` casts a guest KEVENT to a handle, and POSIX locked a
+  mutex inside guest memory: Burnout 3 faulted there before its title screen.
+  A bad handle now fails as on Win32, an invalid one in a multiple-object wait
+  fails instead of timing out forever, and five path calls normalise
+  separators. Three regressions now run off Windows —
+  *[@dplewis](https://github.com/dplewis)* (#241)
+- **The bare `\Device\CdRom0` opens**, for a title querying the volume
+  itself; it failed with "path not found" —
+  *[@MattSG](https://github.com/MattSG)* (#291)
+- **`NtCreateFile` opens an existing directory** when the title passes
+  neither directory flag, as NT does; Win32 refused it with access denied —
+  *[@MattSG](https://github.com/MattSG)* (#292)
+- **DVD SCSI pass-through answers every command.** Only MODE SENSE did; the
+  rest reported success while the title read whatever its heap held in
+  `DataBuffer`. They now report GOOD with zeroed data —
+  *[@MattSG](https://github.com/MattSG)* (#294)
+- **`recomp_diff`**, a register checkpoint ring and a trace-event ring with an
+  address filter, dumped in the layout `tools.diff` reads —
+  *[@MattSG](https://github.com/MattSG)* (#302, #303)
+- **Extra thunks must be valid ordinals.** Any high-bit word near the thunk
+  table was rewritten as a kernel import —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#297)
+- **`RECOMP_VBLANK=0` and empty mean off.** With the dispatch gate on, `0`
+  quietly gave the paced schedule, the opposite of what it asked for. **This
+  changes behaviour:** anyone who set `RECOMP_VBLANK=0` to get vblanks should
+  use `1`. The POSIX open-file limit is also raised: a Finder-launched macOS
+  title failed its ~247th open and carried on with `INVALID_HANDLE_VALUE` —
+  *[@apexJCL](https://github.com/apexJCL)* (#263)
+- **`RECOMP_CS_MODE=guest`** runs critical sections in the guest's own bytes,
+  split from #222 with the review's three notes fixed —
+  *[@LeandroSSB](https://github.com/LeandroSSB)* (#260)
+- **File names match ignoring case on POSIX**, as the Xbox file systems do —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#248)
+- **Truncating a read-only handle is denied** instead of reaching the host —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#245)
+- **Every file delete is logged**, and **`RECOMP_WAIT_LOG`** reports long or
+  timed-out waits —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#246, #247)
+
+**Contributed: devices, audio and video**
+
+- **Trapped MMIO on Linux x86-64.** #191 decoded faults only on arm64, so a
+  title there saw no USB controller and no APU. Otogi now boots with both —
+  *[@sigods](https://github.com/sigods)* (#252)
+- **A named heap page is RAM only for the named block.** Def Jam's mix buffer
+  shared a page with a named heap block, so its last 28 frames played stray
+  RAM on every lap: 386-422 clicks in 330 s, now 1 —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#261)
+- **The APU holds its frame while DirectSound restarts the sequencer.** Each
+  43 ms sample-limit restart left a one-slice hole of silence: about 1,300 in
+  Def Jam's 330 s opening, now 1 —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#264)
+- **Mono HRTF voices keep their two channels**; the filtered left was copied
+  to both —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#298)
+- **`RECOMP_RASTER_THREADS` works on POSIX**, where it was documented and
+  silently did nothing: 110 → 278 Mpx/s on four threads on an M4 —
+  *[@dplewis](https://github.com/dplewis)* (#242)
+- **Vertex programs are decoded once per upload** (420 → 215 ns a vertex
+  under MSVC), **transform constants skip the general dispatch** (7.1 → 2.3
+  ns a word), and **combiner shaders compile once per HLSL text**: one Def Jam
+  scene had 212 states but 10 texts —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#272, #273, #274)
+- **`RECOMP_TEX_BILINEAR` and `RECOMP_TEX_ANISO`**, opt-in filtering in the
+  CPU rasteriser, and **`RECOMP_STRIP_ALT_WINDING`**, which keeps a strip's
+  winding as hardware does —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#253, #249)
+- **Framebuffer snapshots are locked**; two quick flips could reuse a buffer
+  mid-copy and tear it —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#300)
+- **Backends can read back before the frame snapshot**, so a dump no longer
+  shows the previous frame —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#285)
+- **SDL controllers hotplug.** One connected after start could never fill a
+  port —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#305)
+- **`RECOMP_FULLSCREEN` works in the SDL presenter** —
+  *[@christianbemerson](https://github.com/christianbemerson)* (#282)
+- **`PMADDWD`'s overflow is defined** in the scalar helper —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#284)
+- **The MMX and SSE float helpers use intrinsics** on x86-64, checked against
+  the scalar reference over 3.39 M comparisons —
+  *[@LeandroSSB](https://github.com/LeandroSSB)* (#258)
+
+**Contributed: tools, build and docs**
+
+- **`tools.diff`, `tools.diff.fuzz`, its record decoders, `tools.capture`,
+  `tools.provenance` and `tools.resolve`**: compare oracle and recompiled
+  traces, fuzz an adapter against Unicorn, build a local replay case from an
+  XBE, trace where a register's value came from, and map a guest VA to its
+  function —
+  *[@MattSG](https://github.com/MattSG)* (#288, #295, #296, #293, #290, #289)
+- **The conformance suite finds Visual Studio 18.** It looked only under
+  `2022`, and on newer installs the compiled tests skipped silently —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#250)
+- **Every `RECOMP_*` switch on one page**,
+  `docs/runtime/environment-variables.md`; 51 were undocumented —
+  *[@BearddOddity](https://github.com/BearddOddity)* (#251)
+- **`XBOXRECOMP_BUILD_D3D8=OFF`** lets an embedding project skip the bundled
+  D3D8 layer and its libepoxy dependency —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#304)
+- **The MMX integer test builds on ARM64** and reports a skip as a skip,
+  not a pass —
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#283)
+- **"Projects Using This Toolkit" is a table of ports**, community ports
+  included —
+  *[@vyanhursky](https://github.com/vyanhursky)* (#256), with Kung Fu Chaos
+  added —
+  *[@maxiumpro](https://github.com/maxiumpro)* (#271)
+
+**Maintainer**
+
+- **`XC_VIDEO` flags are the raw high-word EEPROM bits.** XAPI reads
+  `raw >> 16 & 0x5F`, so the low-half-word "widescreen | HDTV" reached every
+  title as 0. Titles now see NTSC 4:3 480i at 60 Hz, the modes they saw
+  before. Reported, with the bit layout and its sources, by
+  *[@Tzeentchnet](https://github.com/Tzeentchnet)* (#301)
+- At merge: #241 gained a `sys/stat.h` include for Linux, and #258's
+  `XBOXRECOMP_BUILD_TESTS` defaults on only in a top-level build. The
+  environment-variables page lists this release's new switches.
+
+**Held**, with reasons on each PR:
+- #275, which needs a rebase over #279.
+- #266, #268, #269 and #270, competing APU and heap designs.
+- #286, still a draft; #308, to be split.
+- #222, #231 and #209, as before.
+
+**Testing**
+
+- A clean run is now **988 passed / 1 skipped** (the skip is a POSIX-only test on Windows), up from 936, plus
+  6,368 conformance vectors with no mismatches on an AMD host.
+
+### v0.16.0 — *"Small Print"* (October 2026)
+
+*Four PRs, every one about a few bytes the tools read past or read too wide.
+A `push cx` moved the stack by four bytes where the CPU moves it by two. An
+MSVC byte index table, `00 02 02 00`, was read as one more dword arm of the
+switch in front of it. Functions behind `nop` padding went unnoticed because
+only `int3` counted as padding. And a save file opened by its bare name,
+`Data.ssx`, lost the directory handle that said where it lived. Each was
+small, and each stopped a game: Jet Set Radio Future's attract demo, SSX 3's
+saves on Linux, and Panzer Dragoon Orta's first boot.*
+
+**Contributed: disassembler**
+
+- **Vtable methods that never reach a `ret` inside their own gap are found.**
+  The closed-body proof refused 103 of JSRF's methods. They were guarded vcall
+  tails (`test eax, eax ; je done ; … ; jmp [eax+N]`), dispatchers whose
+  switch arms are other methods, and error paths that leave by a direct `jmp`
+  to a helper nobody had found yet. A body may now close through an indirect
+  tail via memory, through a proven entry, or through a direct branch whose
+  destination is proven the same way in its own gap, eight levels deep. A
+  byte index table is never taken as an entry: v0.15.0 had accepted eight
+  such data words as functions. A measured jump table also stops in front of
+  the byte table packed after it. On JSRF, 111 of the 113 methods are now
+  entries, up from 10, and the attract demo's three are all found —
+  *[@nworkers](https://github.com/nworkers)* (#236)
+
+**Contributed: kernel**
+
+- **The POSIX file backend opens names relative to a `RootDirectory`
+  handle**, as the Win32 backend already did. XAPI's save code opens the save
+  directory, then each file in it by its bare name. On Linux, overwriting an
+  SSX 3 save failed with "Unable to save" (`STATUS_OBJECT_PATH_NOT_FOUND`).
+  `NtCreateFile`, `NtOpenFile`, `NtDeleteFile` and
+  `NtQueryFullAttributesFile` all take the join. A new cross-platform test,
+  `tests/kernel_file_relative`, covers it —
+  *[@bertibertig](https://github.com/bertibertig)* (#237)
+
+**Maintainer: found by Panzer Dragoon Orta**
+
+- **16-bit `push` and `pop` move esp by 2.** `pop cx` emitted `POP32(esp,
+  cx)`, which did not compile. `push cx` compiled but pushed four bytes,
+  leaving the stack two bytes off. A pop to memory now writes after the
+  increment, as x86 does —
+  *[@sp00nznet](https://github.com/sp00nznet)* (#238)
+- **Functions past `nop` padding are gap functions.** `_pass_cc_boundaries`
+  only knew `int3` padding, so Orta's COM forwarders, reached only through
+  vtables, went unfound, and the first one called at boot was an unresolved
+  indirect call. The gap pass now sweeps the addresses past padding first,
+  then the ones straight after a `ret`. Doing both in one sweep split a
+  forwarder's own error return off as a function. On Orta: 17,764 → 17,933
+  functions, unresolved call stubs 71 → 41, and it boots to the SEGA and
+  Smilebit logos —
+  *[@sp00nznet](https://github.com/sp00nznet)* (#239)
+
+**Testing**
+
+- [@dplewis](https://github.com/dplewis) ran a fresh macOS install of
+  v0.15.0: Burnout 3 boots through the EA, Criterion and RenderWare logos to
+  its title screen, with the keyboard working (#19).
+- `tests/kernel_file_relative` and `tests/kernel_file_status` build and pass
+  under MSVC x64 and on Linux (WSL, GCC 14).
+- **Half-Life 2, regenerated and rebuilt on this release.** It finds 51,114
+  functions (51,104 before), lifts every one, reaches its title screen, and
+  runs 90 s with no faults and no unresolved indirect calls. MSVC pads with
+  `int3`, so #239 finds little there, as expected.
+- A clean run is now **936 passed / 0 skipped**, up from 916, plus 6,368
+  conformance vectors with no mismatches on an AMD host.
+
+**Known issue**
+
+- Burnout 3 (sp00nznet/burnout3) built against `main` stops before its first
+  draw. The break is somewhere in `afeb69f..fb09636`, before v0.15.0, and is
+  being bisected; `burnout3` pins `afeb69f` until then (#240).
 
 ### v0.15.0 — *"Second Reading"* (October 2026)
 

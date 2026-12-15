@@ -163,14 +163,14 @@ def list_categories(translator):
 
 
 def _report_unimplemented(stats):
-    """List the mnemonics that were emitted as TODO comments.
+    """List the mnemonics emitted with RECOMP_UNIMPL runtime markers.
 
-    An unimplemented instruction is not a build error -- it is a comment, and
-    the generated function keeps running with whatever the destination already
-    held. That is the worst kind of failure: it looks like it worked. Wreckless
-    booted for weeks with `bsf eax, ecx` translated to nothing, which made the
-    CRT heap's free-list bitmap scan return its own argument and hand out the
-    address of an empty list head.
+    An unimplemented instruction is not a build error. Its effects remain a
+    no-op, but the generated function calls RECOMP_UNIMPL with the instruction
+    and guest address before it continues. The runtime can therefore report or
+    trap the omission. Wreckless booted for weeks with `bsf eax, ecx`
+    translated to nothing, which made the CRT heap's free-list bitmap scan
+    return its own argument and hand out the address of an empty list head.
 
     Sorted by count, with one example address each so the caller can go and
     look at it.
@@ -179,7 +179,8 @@ def _report_unimplemented(stats):
     if not unimplemented:
         return
     total = sum(len(a) for a in unimplemented.values())
-    print(f"{total} instruction(s) unimplemented, emitted as no-op comments "
+    print(f"{total} instruction(s) unimplemented, emitted as RECOMP_UNIMPL "
+          f"runtime calls "
           f"({len(unimplemented)} distinct mnemonics):", file=sys.stderr)
     ranked = sorted(unimplemented.items(),
                     key=lambda kv: (-len(kv[1]), kv[0]))
@@ -188,6 +189,18 @@ def _report_unimplemented(stats):
               file=sys.stderr)
     if len(ranked) > 20:
         print(f"    ... and {len(ranked) - 20} more", file=sys.stderr)
+
+
+def _report_function_split(stats):
+    """--split-functions totals, and every function it left whole."""
+    rep = stats.get("function_split")
+    if not rep:
+        return
+    whole = ", ".join(f"{n} {k[len('whole '):]}" for k, n in sorted(rep.items())
+                      if k.startswith("whole"))
+    print(f"Split {rep.get('split', 0)} functions into {rep.get('chunks', 0)} "
+          f"chunks ({rep.get('cross_jumps', 0)} jumps between chunks)"
+          + (f"; left whole: {whole}" if whole else ""), file=sys.stderr)
 
 
 def main():
@@ -288,6 +301,16 @@ def main():
                         help="Processes that translate functions side by side "
                              "with --split (default 0: one per CPU; 1: all in "
                              "this process). The output is the same either way")
+    parser.add_argument("--split-functions", type=int, metavar="LINES",
+                        default=0,
+                        help="Emit each function longer than LINES lines of "
+                             "C as chunk functions of about LINES/2 lines "
+                             "behind a dispatcher under the original name. "
+                             "MSVC's optimiser time grows much faster than a "
+                             "function's size, and it skips optimising huge "
+                             "functions; chunks compile fast and optimised. "
+                             "0 (default) leaves every function whole. See "
+                             "docs/technical/function-splitting.md")
     parser.add_argument("--seh-prolog", metavar="ADDR",
                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
     parser.add_argument("--seh-epilog", metavar="ADDR",
@@ -367,6 +390,7 @@ def main():
             "icall_sites.json"),
         back_edge_yield=args.back_edge_yield,
         entry_stubs=args.entry_stubs,
+        split_functions=args.split_functions,
     )
 
     t_load = time.time() - t0
@@ -539,6 +563,7 @@ def main():
                   f"(addresses called but not detected as functions)",
                   file=sys.stderr)
         _report_unimplemented(stats)
+        _report_function_split(stats)
         for f_path in stats.get("files", []):
             print(f"  {f_path}", file=sys.stderr)
     else:

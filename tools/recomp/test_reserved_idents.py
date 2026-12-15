@@ -12,6 +12,10 @@ collide, it expands: `void isnan(void);` becomes
 declarator inside `corecrt_math.h`, naming neither the guest function nor the
 clash. Reported from a FIFA Street 2 port, where it cost a day.
 
+On GCC the same declaration expands to `void __builtin_isnan(void);`, which
+the compiler accepts, so a bare redeclaration is not a portable negative
+control. The probe also `#error`s when the name is defined as a macro.
+
 Both checks compile against the headers a generated TU actually includes, and
 the positive sweep is paired with a negative control that feeds the same
 harness the unmangled name and requires it to fail -- a sweep that passes
@@ -113,12 +117,46 @@ class ReservedIdentTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, _FUNC_RESERVED_IDENT,
                               f"{name} is missing from the reserved set")
-                rc, _ = _compile(f"void {name}(void);\nvoid {name}(void) {{ }}")
+                # A function-like math macro may expand `void isnan(void);`
+                # to `void __builtin_isnan(void);`, which GCC accepts. The
+                # #ifdef catches that case; the redeclaration still catches
+                # ordinary libc functions (exit, abs, round, ...).
+                rc, _ = _compile(
+                    f"#ifdef {name}\n"
+                    f"#error \"{name} is a reserved macro\"\n"
+                    f"#endif\n"
+                    f"void {name}(void);\n"
+                    f"void {name}(void) {{ }}")
                 self.assertNotEqual(
                     rc, 0,
-                    f"`void {name}(void);` compiled clean, so it does not "
+                    f"unmangled {name} compiled clean, so it does not "
                     f"need to be in the reserved set -- or the headers this "
                     f"test includes no longer match a generated TU")
+
+
+    def test_posix_isatty_is_mangled(self):
+        """A guest isatty must not shadow the host libc function."""
+        if os.name != "posix":
+            self.skipTest("POSIX-only host symbol")
+
+        ident = _func_ident(ADDR, "isatty")
+        self.assertEqual(ident, f"isatty_{ADDR:08X}")
+
+        # Negative control: the original declaration conflicts
+        # with the POSIX function declared by unistd.h.
+        rc, _ = _compile(
+            "#include <unistd.h>\n"
+            "void isatty(void) {}\n"
+        )
+        self.assertNotEqual(rc, 0)
+
+        # Mangled guest and real host function coexist.
+        rc, err = _compile(
+            "#include <unistd.h>\n"
+            f"void {ident}(void) {{}}\n"
+            "int host_isatty(void) { return isatty(-1); }\n"
+        )
+        self.assertEqual(rc, 0, err)
 
     def test_ordinary_names_are_left_alone(self):
         """Mangling is not free: it shows up in every trace and backtrace."""
