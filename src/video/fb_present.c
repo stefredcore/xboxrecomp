@@ -74,9 +74,12 @@ static int           s_auto_enter_ms = -1;
  * rasteriser is writing, so what it shows cannot be half of anything.
  *
  * Two buffers and an index, swapped after the copy completes, so the window
- * thread is never reading the one being filled. */
+ * thread is never reading the one being filled. The lock covers the window's
+ * copy too: two flips while the window is still copying would otherwise
+ * refill the buffer it is reading (upstream e17123c). */
 static uint32_t     *s_present[2];
 static volatile LONG s_present_idx = -1;   /* -1 until the first flip */
+static SRWLOCK       s_present_lock = SRWLOCK_INIT;
 static HANDLE s_flip_event;                /* a new frame, waited for without vsync */
 static volatile LONG s_no_vsync;           /* RECOMP_PRESENT_VSYNC=0, or vsync turned off */
 static int s_full;                         /* borderless fullscreen (F11) */
@@ -502,9 +505,13 @@ void xbox_FramebufferWindowDefer(int on)
 
 void xbox_FramebufferWindowPublish(void)
 {
-    LONG idx = InterlockedExchange(&s_pending_idx, -1);
+    LONG idx;
+
+    AcquireSRWLockExclusive(&s_present_lock);
+    idx = InterlockedExchange(&s_pending_idx, -1);
     if (idx >= 0)
         InterlockedExchange(&s_present_idx, idx);
+    ReleaseSRWLockExclusive(&s_present_lock);
     if (s_flip_event)
         SetEvent(s_flip_event);
 }
@@ -514,6 +521,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     const uint8_t *src;
     LONG next;
     uint32_t bpp, x, y;
+    GpuFrame pg;
 
     if (s_trace_fb < 0)
         s_trace_fb = getenv("RECOMP_TRACE_FB_PRESENT") != NULL;
@@ -522,6 +530,27 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
         return;
     if (getenv("RECOMP_FB_VA"))
         return;                       /* pinned: leave the old path alone */
+    /* The back end's frame first, outside the lock: it waits on the GPU. */
+    pg.f.handle = NULL;
+    if (s_gpu_frame) {
+        GpuFrame g;
+        g.f.scale_x = 0;
+        g.f.fx = g.f.fy = 0.0f;
+        g.f.flags = 0;
+        if (s_gpu_frame(fb_va, pitch, &g.f) && g.f.handle
+                && (g.f.scale > 1 || g.f.scale_x > 1 || g.f.fx > 0.0f)) {
+            if (!g.f.scale_x)
+                g.f.scale_x = g.f.scale;
+            if (!(g.f.fx > 0.0f && g.f.fy > 0.0f)) {
+                g.f.fx = (float)g.f.scale_x;
+                g.f.fy = (float)g.f.scale;
+            }
+            g.mode = (g.f.flags & XBOX_GPU_FRAME_RESOLVED) ? 0 : aa_mode(pitch / s_fb_width);
+            g.aa_sy = (g.f.flags & XBOX_GPU_FRAME_RESOLVED) ? 1 : s_fb_aa_sy;
+            pg = g;
+        }
+    }
+    AcquireSRWLockExclusive(&s_present_lock);
     next = (s_present_idx == 0) ? 1 : 0;
     if (s_trace_fb) {
         static unsigned present_logs;
@@ -536,8 +565,10 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     if (!s_present[next]) {
         s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height,
                                              4);
-        if (!s_present[next])
+        if (!s_present[next]) {
+            ReleaseSRWLockExclusive(&s_present_lock);
             return;
+        }
     }
     bpp = pitch / s_fb_width;
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
@@ -566,32 +597,41 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     }
     present_dump(s_present[next], fb_va, pitch);
     s_present_aspect[next] = s_frame_aspect;
-    s_present_gpu[next].f.handle = NULL;
-    if (s_gpu_frame) {
-        GpuFrame g;
-        g.f.scale_x = 0;
-        g.f.fx = g.f.fy = 0.0f;
-        g.f.flags = 0;
-        if (s_gpu_frame(fb_va, pitch, &g.f) && g.f.handle
-                && (g.f.scale > 1 || g.f.scale_x > 1 || g.f.fx > 0.0f)) {
-            if (!g.f.scale_x)
-                g.f.scale_x = g.f.scale;
-            if (!(g.f.fx > 0.0f && g.f.fy > 0.0f)) {
-                g.f.fx = (float)g.f.scale_x;
-                g.f.fy = (float)g.f.scale;
-            }
-            g.mode = (g.f.flags & XBOX_GPU_FRAME_RESOLVED) ? 0 : aa_mode(bpp);
-            g.aa_sy = (g.f.flags & XBOX_GPU_FRAME_RESOLVED) ? 1 : s_fb_aa_sy;
-            s_present_gpu[next] = g;
-        }
-    }
+    s_present_gpu[next] = pg;
     /* Published only once it is whole -- and, deferred, at its vblank. */
     if (s_defer)
         InterlockedExchange(&s_pending_idx, next);
     else
         InterlockedExchange(&s_present_idx, next);
+    ReleaseSRWLockExclusive(&s_present_lock);
     if (s_flip_event)
         SetEvent(s_flip_event);
+}
+
+/* The shown frame and what goes with it, copied under the lock; its index,
+ * or -1 before the first flip. */
+static LONG present_take(uint32_t *dst, GpuFrame *g, float *aspect)
+{
+    LONG idx;
+
+    AcquireSRWLockShared(&s_present_lock);
+    idx = s_present_idx;
+    if (idx >= 0) {
+        if (g)
+            *g = s_present_gpu[idx];
+        if (aspect)
+            *aspect = s_present_aspect[idx];
+        if (s_present[idx])
+            memcpy(dst, s_present[idx], (size_t)s_fb_width * s_fb_height * 4);
+    }
+    ReleaseSRWLockShared(&s_present_lock);
+    return idx;
+}
+
+/* The shown frame alone (tests/fb_present). */
+static int fb_copy_presented_frame(uint32_t *dst)
+{
+    return present_take(dst, NULL, NULL) >= 0;
 }
 
 /* Title bar, the way ps3recomp's window shows it. Written by the flip,
@@ -1040,6 +1080,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
         int paced = 0;
+        GpuFrame g;
+        float aspect = 0.0f;
+        LONG idx = -1;
         if (s_no_vsync && s_flip_event)
             WaitForSingleObject(s_flip_event, 16);
         fb_handoff_shown(hwnd, 0);
@@ -1047,11 +1090,12 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_present_idx >= 0 && s_rgb) {
+        if (s_rgb)
+            idx = present_take(s_rgb, &g, &aspect);
+        if (idx >= 0 && s_rgb) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the
              * next flip lands mid-blit. */
-            LONG idx = s_present_idx;
             if (s_trace_fb) {
                 static LONG last_idx = -2;
                 if (idx != last_idx) {
@@ -1063,14 +1107,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 }
             }
             int video = 0, shown = -1;
-            GpuFrame g = s_present_gpu[idx];
-            if (s_present[idx])
-                memcpy(s_rgb, s_present[idx],
-                       (size_t)s_fb_width * s_fb_height * 4);
             if (!fb_pinned)
                 video = fb_overlay();
             gpu_present_set_aspect(video ? (float)s_fb_width / (float)s_fb_height
-                                         : s_present_aspect[idx]);
+                                         : aspect);
             if (!video && g.f.handle && gpu_present_active())
                 shown = gpu_present_shared(g.f.handle,
                                            (uint32_t)lrintf((float)s_fb_width * g.f.fx),

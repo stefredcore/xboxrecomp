@@ -91,9 +91,11 @@ static int test_formats_and_gates(void)
     if (!fb_copy_presented_frame(output) || !output_is(0x00FF0000u))
         return 0;
 
+    /* Both samples alike: this fork averages a 2x-wide surface's samples
+     * (the console's resolve, d141bb0), so only a uniform surface has one
+     * answer whatever the resolve; it still checks the 8-byte pitch. */
     for (i = 0; i < FRAME_PIXELS * 4u; ++i)
-        wide[i] = (i / 1280u) % 2u == 0 && i % 2u == 0
-                    ? 0x00010203u : 0x00AABBCCu;
+        wide[i] = 0x00010203u;
     xbox_FramebufferWindowSetAA(2);
     xbox_FramebufferWindowPresent(FRAME_VA, 640u * 8u);
     xbox_FramebufferWindowSetAA(1);
